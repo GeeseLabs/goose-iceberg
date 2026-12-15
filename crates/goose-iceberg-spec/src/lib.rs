@@ -1,0 +1,47 @@
+// Copyright 2026 GeeseLabs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Iceberg metadata and binary codecs over caller-owned bytes.
+//!
+//! ```
+//! use goose_iceberg_spec::Field;
+//! use goose_iceberg_spec::TableMetadata;
+//!
+//! let table = TableMetadata::new(
+//!     3,
+//!     "a865af03-c178-4d48-87b3-97a230841462",
+//!     "s3://lake/items",
+//!     0,
+//!     &[Field::new(1, "item", "long", true)],
+//! )?;
+//! let parsed = TableMetadata::parse(&table.to_bytes()?)?;
+//! assert_eq!(parsed.next_row_id(), Some(0));
+//! assert_eq!(parsed.historical_field(1)?.name, "item");
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+pub mod deletes;
+pub mod location;
+pub mod manifest;
+mod metadata;
+pub mod puffin;
+mod schema;
+pub mod transform;
+
+pub use manifest::Entry;
+pub use metadata::*;
+pub use schema::*;
+pub const ROW_ID: i32 = 2147483540;
+pub const UPDATED_ID: i32 = 2147483539;
+pub const PATH_ID: i32 = 2147483546;
+pub const POS_ID: i32 = 2147483545;
