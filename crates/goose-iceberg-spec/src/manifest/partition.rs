@@ -1,0 +1,220 @@
+// Copyright 2026 GeeseLabs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Keep partition datums out of JSON so non-finite values and signed zero
+//! survive decoding. The manifest writer determines the physical Avro type.
+use super::*;
+use crate::decimal_type;
+use crate::fixed_width;
+use crate::transform::Transform;
+
+pub(super) struct PartitionField<'a> {
+    pub schema: Value,
+    name: &'a str,
+    writer: &'a str,
+    promoted: &'a str,
+}
+
+fn decimal_width(precision: u8) -> usize {
+    // Minimal signed two's-complement width for the full precision.
+    let bits = 128 - (10u128.pow(precision.into()) - 1).leading_zeros();
+    (bits + 1).div_ceil(8) as usize
+}
+
+impl<'a> PartitionField<'a> {
+    pub fn resolve(
+        table: &'a Table,
+        writer_schema: &'a Value,
+        spec: &'a Value,
+    ) -> Result<Vec<Self>> {
+        let sources = writer_schema["fields"].as_array().unwrap();
+        let mut fields = Vec::new();
+        for f in spec["fields"].as_array().unwrap() {
+            let source_id = f["source-id"].as_i64().unwrap() as i32;
+            let source = sources
+                .iter()
+                .find(|s| s["id"] == source_id)
+                .context("partition source missing from writer schema")?;
+            let name = string(f, "name")?;
+            let id = number(f, "field-id")?;
+            let transform = string(f, "transform")?.parse::<Transform>()?;
+            let writer = transform.result_type(string(source, "type")?)?;
+            let promoted = transform.result_type(&table.historical_field(source_id)?.ty)?;
+            let avro = match writer {
+                "date" => json!("int"),
+                "time" | "timestamp" | "timestamptz" => json!("long"),
+                "binary" => json!("bytes"),
+                "uuid" => {
+                    json!({"type":"fixed","name":format!("uuid_{id}"),"size":16,"logicalType":"uuid"})
+                }
+                "int" | "long" | "float" | "double" | "string" | "boolean" => json!(writer),
+                _ => {
+                    if let Some(width) = fixed_width(writer) {
+                        json!({"type":"fixed","name":format!("fixed_{id}"),"size":width})
+                    } else {
+                        let (precision, scale) =
+                            decimal_type(writer).context("unsupported partition source type")?;
+                        json!({"type":"fixed","name":format!("decimal_{id}"),"size":decimal_width(precision),
+                        "logicalType":"decimal","precision":precision,"scale":scale})
+                    }
+                }
+            };
+            let schema = json!({"name":name,"field-id":id,"type":["null",avro],"default":null});
+            fields.push(Self {
+                schema,
+                name,
+                writer,
+                promoted,
+            });
+        }
+        Ok(fields)
+    }
+
+    fn literal(&self, value: &Datum) -> Result<Literal> {
+        use Literal::*;
+        let Datum::Union(_, value) = value else {
+            anyhow::bail!("expected optional partition value")
+        };
+        Ok(match (self.writer, value.as_ref()) {
+            (_, Datum::Null) => Null,
+            ("int", Datum::Int(n)) if self.promoted == "long" => Long((*n).into()),
+            ("int", Datum::Int(n)) => Int(*n),
+            ("long", Datum::Long(n)) => Long(*n),
+            ("float", Datum::Float(x)) if self.promoted == "double" => Double((*x).into()),
+            ("float", Datum::Float(x)) => Float(*x),
+            ("double", Datum::Double(x)) => Double(*x),
+            ("date", Datum::Int(n) | Datum::Date(n)) => Date(*n),
+            ("time", Datum::Long(n) | Datum::TimeMicros(n)) => Time(*n),
+            (
+                "timestamp" | "timestamptz",
+                Datum::Long(n) | Datum::TimestampMicros(n) | Datum::LocalTimestampMicros(n),
+            ) => Timestamp(*n),
+            ("boolean", Datum::Boolean(v)) => Boolean(*v),
+            ("string", Datum::String(s)) => String(s.clone()),
+            ("binary", Datum::Bytes(b)) => Binary(b.clone()),
+            ("uuid", Datum::Uuid(u)) => Uuid(*u.as_bytes()),
+            (ty, Datum::Fixed(width, bytes)) => {
+                ensure!(
+                    Some(*width) == fixed_width(ty) && *width == bytes.len(),
+                    "incorrect fixed width"
+                );
+                Fixed(bytes.clone())
+            }
+            (ty, Datum::Decimal(d)) => {
+                let (p, _) = decimal_type(ty).context("unexpected decimal")?;
+                let bytes = Vec::<u8>::try_from(d)?;
+                ensure!(bytes.len() == decimal_width(p), "incorrect decimal width");
+                let mut signed = [if bytes[0] & 128 == 0 { 0 } else { 255 }; 16];
+                signed[16 - bytes.len()..].copy_from_slice(&bytes);
+                let n = i128::from_be_bytes(signed);
+                ensure!(n.unsigned_abs() < 10u128.pow(p.into()), "decimal overflow");
+                Decimal(n)
+            }
+            _ => anyhow::bail!("invalid partition value"),
+        })
+    }
+}
+
+/// Define each named fixed type once. UUID and fixed[16] have different
+/// logical types even though they occupy the same number of bytes.
+pub(super) fn writer_schema(fields: Vec<PartitionField<'_>>) -> Vec<Value> {
+    let mut names = BTreeMap::new();
+    fields
+        .into_iter()
+        .map(|mut field| {
+            let ty = &mut field.schema["type"][1];
+            if ty["type"] == "fixed" {
+                let name = names
+                    .entry(field.writer)
+                    .or_insert_with(|| ty["name"].clone());
+                if name != &ty["name"] {
+                    *ty = name.clone();
+                }
+            }
+            field.schema
+        })
+        .collect()
+}
+
+pub(super) fn read(
+    datum: &mut Datum,
+    fields: &[PartitionField<'_>],
+) -> Result<BTreeMap<String, Literal>> {
+    fn member<'a>(record: &'a mut Datum, key: &str) -> Result<&'a mut Datum> {
+        let Datum::Record(items) = record else {
+            anyhow::bail!("invalid record")
+        };
+        Ok(&mut items
+            .iter_mut()
+            .find(|(name, _)| name == key)
+            .context("missing record member")?
+            .1)
+    }
+    let partition = member(member(datum, "data_file")?, "partition")?;
+    let Datum::Record(items) = std::mem::replace(partition, Datum::Null) else {
+        anyhow::bail!("invalid partition record")
+    };
+    ensure!(items.len() == fields.len(), "wrong partition width");
+    let items: BTreeMap<_, _> = items.into_iter().collect();
+    fields
+        .iter()
+        .map(|f| {
+            let value = items.get(f.name).context("missing partition value")?;
+            Ok((f.name.to_owned(), f.literal(value)?))
+        })
+        .collect()
+}
+
+pub(super) fn write(
+    body: &mut Avro,
+    fields: &[PartitionField<'_>],
+    values: &BTreeMap<String, Literal>,
+) -> Result<()> {
+    use Literal::*;
+    ensure!(fields.len() == values.len(), "wrong partition width");
+    for f in fields {
+        let v = values.get(f.name).context("missing partition field")?;
+        body.long(u64::from(!matches!(v, Null)));
+        match (f.writer, v) {
+            (_, Null) => (),
+            ("int", Int(n)) | ("date", Date(n)) => body.long(i64::from(*n) as u64),
+            ("long", Long(n)) | ("time", Time(n)) | ("timestamp" | "timestamptz", Timestamp(n)) => {
+                body.long(*n as u64)
+            }
+            ("string", String(s)) => body.string(s),
+            ("boolean", Boolean(v)) => body.0.push(u8::from(*v)),
+            ("float", Float(x)) => body.0.extend(x.to_le_bytes()),
+            ("double", Double(x)) => body.0.extend(x.to_le_bytes()),
+            ("binary", Binary(bytes)) => {
+                body.long(bytes.len() as u64);
+                body.0.extend(bytes);
+            }
+            ("uuid", Uuid(bytes)) => body.0.extend(bytes),
+            (ty, Fixed(bytes)) => {
+                ensure!(
+                    fixed_width(ty) == Some(bytes.len()),
+                    "incorrect fixed width"
+                );
+                body.0.extend(bytes);
+            }
+            (ty, Decimal(n)) => {
+                let (p, _) = decimal_type(ty).context("unexpected decimal")?;
+                ensure!(n.unsigned_abs() < 10u128.pow(p.into()), "decimal overflow");
+                body.0.extend(&n.to_be_bytes()[16 - decimal_width(p)..]);
+            }
+            _ => anyhow::bail!("invalid partition type for {}", f.name),
+        }
+    }
+    Ok(())
+}

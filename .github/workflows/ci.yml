@@ -1,0 +1,98 @@
+# Copyright 2026 GeeseLabs Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Iceberg
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  check:
+    name: Check (license, fmt, taplo, typos, deny, sans-IO, clippy, doc)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Apache-2.0 license headers
+        uses: korandoru/hawkeye@v6
+      - name: Install taplo
+        uses: taiki-e/install-action@taplo
+      - name: Check TOML formatting
+        run: taplo format --check
+      - name: Check typos
+        uses: crate-ci/typos@v1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rustfmt
+      - name: Check Rust formatting
+        run: cargo +nightly fmt --all -- --check
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+      - name: Check advisories and licenses (cargo-deny)
+        run: cargo deny check
+      - name: Check sans-IO dependencies
+        run: |
+          cargo tree -p goose-iceberg-spec --prefix none > "$RUNNER_TEMP/spec-tree"
+          if grep -E '^(arrow|parquet|tokio|reqwest|opendal)(-| )' "$RUNNER_TEMP/spec-tree"; then exit 1; fi
+      - name: Check clippy
+        run: cargo +stable clippy --workspace --all-targets -- -D warnings
+      - name: Check documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +stable doc --workspace --no-deps
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare native DuckDB 2.0.1 and Iceberg
+        run: |
+          python3 -m pip install duckdb==2.0.1
+          python3 -c 'import duckdb; assert duckdb.__version__ == "2.0.1"; duckdb.sql("INSTALL iceberg"); duckdb.sql("LOAD iceberg")'
+      - name: Run workspace tests (mandatory DuckDB 2.0.1 parity)
+        env:
+          CI: "true"
+        run: cargo test --workspace --all-targets
+      - name: Run doctests
+        run: cargo test --workspace --doc
