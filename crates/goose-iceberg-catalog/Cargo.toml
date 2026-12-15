@@ -16,6 +16,8 @@
 edition.workspace = true
 license.workspace = true
 name = "goose-iceberg-catalog"
+repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
@@ -46,3 +48,6 @@ s3-tables = [
   "dep:sha2",
   "dep:time",
 ]
+
+[lints]
+workspace = true

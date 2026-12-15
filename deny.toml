@@ -55,7 +55,6 @@ exceptions = [
 ]
 
 [bans]
-allow-wildcard-paths = true
 multiple-versions = "allow"
 wildcards = "deny"
 
