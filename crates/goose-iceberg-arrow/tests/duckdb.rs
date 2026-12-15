@@ -24,11 +24,15 @@ use arrow_array::Array;
 use arrow_array::Int32Array;
 use arrow_array::Int64Array;
 use arrow_array::RecordBatch;
+use goose_iceberg_arrow::ParquetCompression;
 use goose_iceberg_arrow::arrow_schema;
 use goose_iceberg_arrow::lineage_fields;
 use goose_iceberg_arrow::position_deletes;
 use goose_iceberg_arrow::scan;
+use goose_iceberg_arrow::write_data_file;
+use goose_iceberg_arrow::write_equality_deletes;
 use goose_iceberg_arrow::write_parquet;
+use goose_iceberg_arrow::write_puffin_dv_for_file;
 use goose_iceberg_catalog::Catalog;
 use goose_iceberg_catalog::CommitOutcome;
 use goose_iceberg_catalog::CommitRequirement;
@@ -46,18 +50,21 @@ use goose_iceberg_spec::manifest;
 use goose_iceberg_spec::puffin::Vectors;
 use goose_iceberg_spec::puffin::puffin_blobs;
 use goose_iceberg_spec::puffin::write_puffin;
+use goose_iceberg_storage::OpendalObjectIO;
 use serde_json::Value;
 use serde_json::json;
 
 struct Fixture {
     io: LocalCatalog,
+    storage: OpendalObjectIO,
     table: TableMetadata,
     live: Vec<Entry>,
     checks: Vec<(String, bool, Value)>,
 }
 impl Fixture {
     fn new(path: std::path::PathBuf, format: u8) -> Result<Self> {
-        let io = LocalCatalog::new(path)?;
+        let io = LocalCatalog::new(&path)?;
+        let storage = OpendalObjectIO::fs(&path)?;
         let table = TableMetadata::new(
             format,
             "0f7969e7-8c70-4376-8ec2-ab04945b093e",
@@ -67,6 +74,7 @@ impl Fixture {
         )?;
         Ok(Self {
             io,
+            storage,
             table,
             live: vec![],
             checks: vec![],
@@ -78,7 +86,7 @@ impl Fixture {
     fn put(&self, suffix: &str, bytes: &[u8]) -> Result<Entry> {
         let id = self.next();
         let path = format!("{}/data/{id}-{suffix}", self.io.location());
-        self.io.put(&path, bytes)?;
+        self.storage.put(&path, bytes)?;
         Ok(Entry {
             path,
             size: bytes.len() as u64,
@@ -94,7 +102,9 @@ impl Fixture {
             arrow_schema(self.table.fields())?,
             vec![Arc::new(Int64Array::from(rows))],
         )?;
-        let mut data = self.put("rows.parquet", &write_parquet(&batch)?)?;
+        let written = write_data_file(self.table.fields(), &[batch], ParquetCompression::Snappy)?;
+        assert_eq!(written.record_count, count);
+        let mut data = self.put("rows.parquet", &written.bytes)?;
         data.count = count;
         self.live.push(data);
         self.publish("append", &[])
@@ -105,13 +115,13 @@ impl Fixture {
         let mut delete = if self.table.format() == 2 {
             self.put("pos.parquet", &position_deletes(&vectors)?)?
         } else {
-            let bytes = write_puffin(&vectors)?;
-            let blob = &puffin_blobs(&bytes)?[0];
-            let mut d = self.put("dv.puffin", &bytes)?;
-            d.offset = Some(blob.offset as u64);
-            d.length = Some(blob.length as u64);
-            d.reference = Some(path);
-            d
+            let written =
+                write_puffin_dv_for_file(&path, &vectors[&path], self.next(), self.next())?;
+            let staged = self.put("dv.puffin", &written.bytes)?;
+            Entry {
+                path: staged.path,
+                ..written.entry
+            }
         };
         delete.content = 1;
         delete.count = 1;
@@ -137,7 +147,7 @@ impl Fixture {
             let group = |entries: &[Entry]| {
                 entries
                     .iter()
-                    .filter(|e| e.content == kind)
+                    .filter(|e| u64::from(e.content != 0) == kind)
                     .cloned()
                     .collect::<Vec<_>>()
             };
@@ -154,7 +164,7 @@ impl Fixture {
                 &gone,
                 [kind as u8 + 10; 16],
             )?;
-            self.io.put(&m.manifest_path, &bytes)?;
+            self.storage.put(&m.manifest_path, &bytes)?;
             if kind == 0
                 && live
                     .iter()
@@ -165,7 +175,7 @@ impl Fixture {
             list.push(m)
         }
         manifest::allocate_list(&self.table, &mut snap, &mut list)?;
-        self.io.put(
+        self.storage.put(
             &snap.manifest_list,
             &manifest::encode_list(&snap, &list, [22; 16])?,
         )?;
@@ -297,7 +307,24 @@ fn native_iceberg_scan() -> Result<()> {
     upgrade.compact()?;
     upgrade.check(json!([[7, 0, 1], [8, 1, 1], [9, 2, 2]]))?;
 
+    let mut eq = Fixture::new(dir.path().join("equality"), 2)?;
+    eq.append(vec![10, 20, 30])?;
+    let batch = RecordBatch::try_new(
+        arrow_schema(eq.table.fields())?,
+        vec![Arc::new(Int64Array::from(vec![20]))],
+    )?;
+    let written = write_equality_deletes(eq.table.fields(), &[1], &[batch])?;
+    eq.live.push(Entry {
+        content: 2,
+        equality_ids: vec![1],
+        count: written.record_count,
+        ..eq.put("eq.parquet", &written.bytes)?
+    });
+    eq.publish("delete", &[])?;
+    eq.check(json!([[10], [30]]))?;
+
     let mut checks = v2.checks;
+    checks.extend(eq.checks);
     checks.extend(v3.checks);
     checks.extend(upgrade.checks);
     let mut child =

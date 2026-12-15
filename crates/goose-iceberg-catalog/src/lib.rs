@@ -56,6 +56,17 @@ use goose_iceberg_spec::location::object_key;
 use goose_iceberg_spec::manifest;
 
 pub mod governance;
+#[cfg(any(feature = "rest", feature = "s3-tables"))]
+mod http;
+#[cfg(feature = "rest")]
+pub mod rest;
+pub mod retention;
+#[cfg(feature = "rest")]
+pub use rest::RestCatalog;
+#[cfg(feature = "s3-tables")]
+pub mod s3_tables;
+#[cfg(feature = "s3-tables")]
+pub use s3_tables::S3TablesCatalog;
 #[cfg(feature = "local")]
 mod local;
 #[cfg(feature = "local")]
@@ -103,10 +114,12 @@ fn load_snapshot(
     table: &TableMetadata,
     snapshot: &Snapshot,
 ) -> Result<(Vec<manifest::ManifestFile>, manifest::DecodedSnapshot)> {
+    io.validate_object_path(&snapshot.manifest_list)?;
     let list = io.get(&snapshot.manifest_list)?;
     let mut objects = BTreeMap::new();
     let manifests = manifest::decode_list(snapshot, &list)?;
     for m in &manifests {
+        io.validate_object_path(&m.manifest_path)?;
         let data = io.get(&m.manifest_path)?;
         ensure!(
             data.len() as u64 == m.manifest_length,
@@ -387,12 +400,12 @@ impl std::fmt::Display for Conflict {
 }
 impl std::error::Error for Conflict {}
 
-/// Numbered metadata is visible but its durability or hint update is uncertain.
+/// Publication may have succeeded. Reconcile against the catalog before retrying.
 #[derive(Debug)]
 pub struct DurabilityUncertain;
 impl std::fmt::Display for DurabilityUncertain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("metadata published with uncertain durability or hint")
+        f.write_str("metadata publication or durability is uncertain")
     }
 }
 impl std::error::Error for DurabilityUncertain {}

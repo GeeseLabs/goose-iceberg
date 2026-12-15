@@ -1280,3 +1280,115 @@ fn pruning_preserves_widened_types_and_deletions() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn retention_shared_manifests_and_delete_files() -> Result<()> {
+    use goose_iceberg_catalog::retention::RetentionPolicy;
+    use goose_iceberg_spec::location::object_key;
+    use goose_iceberg_spec::puffin::puffin_blobs;
+    use goose_iceberg_spec::puffin::write_puffin;
+    for version in [2, 3] {
+        let dir = tempfile::tempdir()?;
+        let io = LocalCatalog::new(dir.path())?;
+        let root = io.location();
+        let t = TableMetadata::new(
+            version,
+            "0f7969e7-8c70-4376-8ec2-ab04945b093e",
+            root,
+            0,
+            &[Field::new(1, "key", "long", true)],
+        )?;
+        let first = snapshot(&io, 1, None);
+        let mut list = vec![stage_data(&io, &t, &first, "shared", &[])?];
+        let t = stage_list(&io, &t, first, &mut list)?;
+        let data = format!("{root}/data/shared");
+        let delete = Entry {
+            path: format!("{root}/data/pos.parquet"),
+            content: 1,
+            count: 1,
+            size: 10,
+            snapshot: 2,
+            sequence: 2,
+            file_sequence: 2,
+            ..Entry::default()
+        };
+        let eq = Entry {
+            path: format!("{root}/data/eq.parquet"),
+            content: 2,
+            equality_ids: vec![1],
+            ..delete.clone()
+        };
+        let mut pos = delete;
+        if version == 3 {
+            let bytes = write_puffin(&[(data.clone(), [0].into_iter().collect())].into())?;
+            let blob = &puffin_blobs(&bytes)?[0];
+            pos.path = format!("{root}/data/dv.puffin");
+            pos.offset = Some(blob.offset as u64);
+            pos.length = Some(blob.length as u64);
+            pos.size = bytes.len() as u64;
+            pos.reference = Some(data.clone());
+            io.put(&pos.path, &bytes)?;
+        }
+        let second = snapshot(&io, 2, Some(1));
+        let (m, bytes) = manifest::encode_manifest(
+            &t,
+            &second,
+            format!("{root}/metadata/deletes"),
+            &[pos.clone(), eq.clone()],
+            &[],
+            [4; 16],
+        )?;
+        io.put(&m.manifest_path, &bytes)?;
+        list.push(m);
+        let t = stage_list(&io, &t, second, &mut list)?;
+        let head = format!("{root}/metadata/v2.metadata.json");
+        let old = format!("{root}/metadata/v1.metadata.json");
+        let mut value = t.json().clone();
+        value["metadata-log"] = json!([{"metadata-file":old,"timestamp-ms":1}]);
+        let t = TableMetadata::validate(value)?;
+        let policy = RetentionPolicy {
+            min_snapshots_to_keep: 1,
+            max_snapshot_age_ms: 5,
+        };
+        let plan = policy.plan(&t, &io, &head, 100)?;
+        assert_eq!(plan.retained_snapshots(), &[2].into());
+        let live = [
+            &head,
+            &old,
+            &t.current().unwrap().manifest_list,
+            &list[0].manifest_path,
+            &list[1].manifest_path,
+            &data,
+            &eq.path,
+            &pos.path,
+        ];
+        assert_eq!(
+            plan.reachable_objects(),
+            &live
+                .into_iter()
+                .map(|s| object_key(s))
+                .collect::<Result<_>>()?
+        );
+        let gone = &t.snapshots()[&1].manifest_list;
+        let fresh = format!("{root}/data/staged");
+        let hint = format!("{root}/metadata/version-hint.text");
+        let candidates = plan.orphan_candidates(
+            [
+                (gone.as_str(), 89),
+                (&fresh, 90),
+                (&hint, 0),
+                (&data, 0),
+                (&head, 0),
+                ("/outside", 0),
+            ],
+            10,
+        )?;
+        assert_eq!(candidates, [object_key(gone)?].into());
+        let path = object_key(&list[0].manifest_path)?;
+        std::fs::write(&path, vec![0; list[0].manifest_length as usize])?;
+        assert!(policy.plan(&t, &io, &head, 100).is_err());
+        std::fs::remove_file(path)?;
+        assert!(policy.plan(&t, &io, &head, 100).is_err());
+    }
+    Ok(())
+}

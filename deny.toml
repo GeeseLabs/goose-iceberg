@@ -18,6 +18,42 @@ yanked = "deny"
 [licenses]
 allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
 
+# Rustls and its trust roots, plus the Parquet compression codecs.
+exceptions = [
+  { crate = "aws-lc-rs", allow = [
+    "ISC",
+  ] },
+  { crate = "aws-lc-sys", allow = [
+    "ISC",
+    "BSD-3-Clause",
+  ] },
+  { crate = "rustls-webpki", allow = [
+    "ISC",
+  ] },
+  { crate = "snap", allow = [
+    "BSD-3-Clause",
+  ] },
+  { crate = "subtle", allow = [
+    "BSD-3-Clause",
+  ] },
+  { crate = "untrusted", allow = [
+    "ISC",
+  ] },
+  { crate = "webpki-root-certs", allow = [
+    "CDLA-Permissive-2.0",
+  ] },
+  { crate = "zstd", allow = [
+    "BSD-3-Clause",
+  ] },
+  { crate = "zstd-safe", allow = [
+    "BSD-3-Clause",
+  ] },
+  { crate = "zstd-sys", allow = [
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+  ] },
+]
+
 [bans]
 allow-wildcard-paths = true
 multiple-versions = "allow"
