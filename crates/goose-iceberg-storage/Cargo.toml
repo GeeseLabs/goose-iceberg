@@ -16,6 +16,8 @@
 edition.workspace = true
 license.workspace = true
 name = "goose-iceberg-storage"
+repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
@@ -27,3 +29,6 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true

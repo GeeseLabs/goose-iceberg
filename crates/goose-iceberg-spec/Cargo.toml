@@ -16,6 +16,8 @@
 edition.workspace = true
 license.workspace = true
 name = "goose-iceberg-spec"
+repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
@@ -28,3 +30,6 @@ serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true

@@ -16,6 +16,8 @@
 edition.workspace = true
 license.workspace = true
 name = "goose-iceberg-arrow"
+repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
@@ -33,3 +35,6 @@ goose-iceberg-catalog.workspace = true
 goose-iceberg-storage.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true
