@@ -30,5 +30,6 @@ parquet.workspace = true
 
 [dev-dependencies]
 goose-iceberg-catalog.workspace = true
+goose-iceberg-storage.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

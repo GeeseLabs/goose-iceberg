@@ -251,6 +251,13 @@ impl ObjectIO for LocalCatalog {
         fs::read(Self::object_path(path)?).with_context(|| format!("reading {path}"))
     }
     fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.put_if_absent(path, bytes).map(|_| ())
+    }
+}
+
+impl LocalCatalog {
+    /// Atomically install a staged object. Return false for an identical retry.
+    pub fn put_if_absent(&self, path: &str, bytes: &[u8]) -> Result<bool> {
         let path = Self::object_path(path)?;
         ensure!(
             path.starts_with(&self.root) && path != self.root,
@@ -270,17 +277,22 @@ impl ObjectIO for LocalCatalog {
             );
         }
         self.ensure_dir(parent)?;
-        match self.install(&path, bytes, false) {
+        let created = match self.install(&path, bytes, false) {
             Err(err)
                 if err
                     .downcast_ref::<tempfile::PersistError>()
                     .is_some_and(|e| e.error.kind() == std::io::ErrorKind::AlreadyExists) =>
             {
                 ensure!(fs::read(&path)? == bytes, "immutable object already exists");
+                false
             }
-            result => result?,
-        }
-        self.sync_directory(&path)
+            result => {
+                result?;
+                true
+            }
+        };
+        self.sync_directory(&path)?;
+        Ok(created)
     }
 }
 #[cfg(test)]

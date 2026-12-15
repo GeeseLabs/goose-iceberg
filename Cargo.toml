@@ -32,16 +32,34 @@ bytes = "1"
 crc32fast = "1"
 goose-iceberg-catalog = { version = "0.1.0", path = "crates/goose-iceberg-catalog" }
 goose-iceberg-spec = { version = "0.1.0", path = "crates/goose-iceberg-spec" }
+goose-iceberg-storage = { version = "0.1.0", path = "crates/goose-iceberg-storage" }
+hex = "0.4"
+hmac = "0.13"
+opendal = { version = "0.59.5", default-features = false, features = [
+  "services-fs",
+  "services-s3",
+  "services-memory",
+  "http-transport-reqwest",
+  "executors-tokio",
+] }
 parquet = { version = "60", default-features = false, features = [
   "arrow",
+  "snap",
+  "zstd",
   "arrow_canonical_extension_types",
 ] }
 percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = [
+  "blocking",
+  "rustls",
+] }
 roaring = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
 tempfile = "3"
 time = { version = "0.3", default-features = false, features = ["parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 uuid = "1"
 
 [patch.crates-io]

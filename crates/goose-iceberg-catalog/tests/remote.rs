@@ -1,0 +1,477 @@
+// Copyright 2026 GeeseLabs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#![cfg(any(feature = "rest", feature = "s3-tables"))]
+use std::collections::BTreeMap;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Read;
+use std::io::Write;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use anyhow::Result;
+use anyhow::ensure;
+use goose_iceberg_catalog::Catalog;
+use goose_iceberg_catalog::CommitOutcome;
+use goose_iceberg_catalog::CommitRequirement;
+use goose_iceberg_catalog::DurabilityUncertain;
+use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::commit;
+use goose_iceberg_spec::Field;
+use goose_iceberg_spec::TableMetadata;
+use serde_json::Value;
+use serde_json::json;
+
+const ROOT: &str = "s3://bucket/warehouse";
+
+#[derive(Default)]
+struct Store(Mutex<BTreeMap<String, Vec<u8>>>);
+impl ObjectIO for Store {
+    fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.0
+                .lock()
+                .unwrap()
+                .entry(path.into())
+                .or_insert_with(|| bytes.to_vec())
+                == bytes,
+            "collision"
+        );
+        Ok(())
+    }
+    fn get(&self, path: &str) -> Result<Vec<u8>> {
+        Ok(self.0.lock().unwrap()[path].clone())
+    }
+}
+
+fn table(ty: &str) -> Result<TableMetadata> {
+    TableMetadata::new(
+        2,
+        "0f7969e7-8c70-4376-8ec2-ab04945b093e",
+        ROOT,
+        5,
+        &[Field::new(1, "key", ty, true)],
+    )
+}
+
+struct Request {
+    line: String,
+    headers: BTreeMap<String, String>,
+    body: Value,
+}
+
+struct Server {
+    endpoint: String,
+    received: mpsc::Receiver<Request>,
+}
+impl Server {
+    // A zero status simulates a dropped connection *after* receiving the entire body.
+    fn start(responses: Vec<(u16, Value)>) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let (tx, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, response) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut headers = BTreeMap::new();
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    let (key, value) = h.split_once(':').unwrap();
+                    headers.insert(key.to_ascii_lowercase(), value.trim().to_string());
+                }
+                let mut buf = vec![
+                    0;
+                    headers
+                        .get("content-length")
+                        .map_or(0, |s| s.parse().unwrap())
+                ];
+                reader.read_exact(&mut buf).unwrap();
+                let body = if buf.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&buf).unwrap()
+                };
+                tx.send(Request {
+                    line: line.trim().to_owned(),
+                    headers,
+                    body,
+                })
+                .unwrap();
+                if status == 0 {
+                    continue;
+                }
+                let payload = if status == 204 {
+                    String::new()
+                } else {
+                    response.to_string()
+                };
+                write!(stream,"HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len()).unwrap();
+            }
+        });
+        Ok(Self { endpoint, received })
+    }
+    fn next(&self) -> Request {
+        self.received.recv_timeout(Duration::from_secs(3)).unwrap()
+    }
+}
+
+#[cfg(feature = "rest")]
+#[test]
+fn rest_normalizes_trailing_slashes_on_create_and_load() -> Result<()> {
+    use goose_iceberg_catalog::RestCatalog;
+    let table = table("long")?;
+    let server = Server::start(vec![
+        (200, json!({"metadata":table.json()})),
+        (200, json!({"metadata-location":"v1"})),
+        (
+            200,
+            json!({"metadata-location":"v1","metadata":table.json()}),
+        ),
+    ])?;
+    let catalog = |location: &str| {
+        RestCatalog::new(
+            &server.endpoint,
+            "",
+            &["ns"],
+            "t",
+            location,
+            Arc::new(Store::default()),
+        )
+    };
+    for invalid in ["/", "s3://", "s3:///warehouse"] {
+        assert!(catalog(invalid).is_err());
+    }
+    let catalog = catalog(&format!("{ROOT}/"))?;
+    assert_eq!(catalog.location(), ROOT);
+    assert!(catalog.same_location(&format!("{ROOT}//"))?);
+    assert!(!catalog.same_location(&format!("{ROOT}/other"))?);
+    let mut next = table.json().clone();
+    next["location"] = json!(format!("{ROOT}/"));
+    assert_eq!(
+        catalog.compare_and_swap(None, &serde_json::to_vec(&next)?)?,
+        "v1"
+    );
+    assert_eq!(server.next().body["location"], ROOT);
+    let create = server.next().body;
+    assert!(
+        create["updates"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"action":"set-location","location":ROOT}))
+    );
+    assert_eq!(catalog.load()?.unwrap().0, "v1");
+    Ok(())
+}
+
+#[cfg(feature = "rest")]
+#[test]
+fn rest_transactions() -> Result<()> {
+    use goose_iceberg_catalog::RestCatalog;
+    use goose_iceberg_catalog::update;
+    let t = table("long")?;
+    let loaded = json!({"metadata-location":"v1","metadata":t.json()});
+    let read = (200, loaded.clone());
+    let server = Server::start(vec![
+        (404, json!({})),
+        (200, json!({"metadata":t.json()})),
+        read.clone(),
+        read.clone(),
+        read.clone(),
+        read.clone(),
+        (409, json!({})),
+        read.clone(),
+        read.clone(),
+        read.clone(),
+        (200, json!({"metadata-location":"v2"})),
+        (400, json!({})),
+        (503, json!({})),
+        (0, json!({})),
+        (200, json!({})),
+    ])?;
+    let catalog = RestCatalog::new(
+        &server.endpoint,
+        "cat/v 1",
+        &["a/b", "x y"],
+        "t#?%",
+        ROOT,
+        Arc::new(Store::default()),
+    )?
+    .with_bearer_token("test")?
+    .with_header("x-example", "abc")?;
+    let base = "/v1/cat/v%201/namespaces/a%2Fb%1Fx%20y/tables";
+    let url = format!("{base}/t%23%3F%25");
+    let next = |verb: &str, path: &str| {
+        let r = server.next();
+        assert_eq!(r.line, format!("{verb} {path} HTTP/1.1"));
+        assert_eq!(r.headers["authorization"], "Bearer test");
+        assert_eq!(r.headers["x-example"], "abc");
+        r.body
+    };
+    assert_eq!(
+        commit(&catalog, CommitRequirement::Create, &t)?,
+        CommitOutcome::Published("v1".into())
+    );
+    next("GET", &url);
+    let stage = next("POST", base);
+    assert_eq!(stage["stage-create"], true);
+    assert_eq!(stage["name"], "t#?%");
+    let create = next("POST", &url);
+    assert_eq!(create["requirements"], json!([{"type":"assert-create"}]));
+    assert!(
+        create["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["action"] == "add-schema")
+    );
+    let snapshot = goose_iceberg_spec::Snapshot {
+        snapshot_id: 42,
+        parent_snapshot_id: None,
+        sequence_number: 1,
+        timestamp_ms: 10,
+        manifest_list: format!("{ROOT}/metadata/snap-42.avro"),
+        summary: [("operation".into(), "append".into())].into(),
+        schema_id: Some(0),
+        first_row_id: None,
+        added_rows: None,
+    };
+    catalog.put(
+        &snapshot.manifest_list,
+        &goose_iceberg_spec::manifest::encode_list(&snapshot, &[], [4; 16])?,
+    )?;
+    let mut calls = 0;
+    let published = update(&catalog, 1, |old| {
+        calls += 1;
+        let mut meta = old.unwrap().json().clone();
+        meta["properties"]["owner"] = json!("alice");
+        TableMetadata::validate(meta)?.with_snapshot(&snapshot)
+    })?;
+    assert_eq!(published, CommitOutcome::Published("v2".into()));
+    assert_eq!(calls, 2);
+    for _ in 0..2 {
+        for _ in 0..3 {
+            next("GET", &url);
+        }
+        let post = next("POST", &url);
+        let requirements = post["requirements"].as_array().unwrap();
+        for req in [
+            json!({"type":"assert-table-uuid","uuid":t.json()["table-uuid"]}),
+            json!({"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":null}),
+            json!({"type":"assert-current-schema-id","current-schema-id":0}),
+            json!({"type":"assert-last-assigned-field-id","last-assigned-field-id":1}),
+            json!({"type":"assert-last-assigned-partition-id","last-assigned-partition-id":999}),
+        ] {
+            assert!(requirements.contains(&req));
+        }
+        assert_eq!(
+            post["updates"],
+            json!([
+                {"action":"add-snapshot","snapshot":snapshot},
+                {"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":42},
+                {"action":"set-properties","updates":{"owner":"alice"}}
+            ])
+        );
+    }
+    // A failed prepare is definite, even when the server returns a 5xx.
+    for _ in 0..2 {
+        let e = catalog.compare_and_swap(None, &t.to_bytes()?).unwrap_err();
+        assert!(!e.is::<DurabilityUncertain>());
+    }
+    // Two more failed stage calls (connection loss, invalid staged metadata).
+    for _ in 0..2 {
+        assert!(catalog.compare_and_swap(None, &t.to_bytes()?).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rest")]
+#[test]
+fn rest_ambiguous_commit_is_never_replayed() -> Result<()> {
+    use goose_iceberg_catalog::RestCatalog;
+    use goose_iceberg_catalog::update;
+    let t = table("long")?;
+    let read = (200, json!({"metadata-location":"v1","metadata":t.json()}));
+    for (status, uncertain) in [
+        (400, false),
+        (403, false),
+        (408, true),
+        (503, true),
+        (0, true),
+        (200, true),
+    ] {
+        let server = Server::start(vec![
+            read.clone(),
+            read.clone(),
+            read.clone(),
+            (status, json!({})),
+        ])?;
+        let catalog = RestCatalog::new(
+            &server.endpoint,
+            "",
+            &["ns"],
+            "t",
+            ROOT,
+            Arc::new(Store::default()),
+        )?;
+        let mut attempts = 0;
+        let e = update(&catalog, 3, |_| {
+            attempts += 1;
+            Ok(t.clone())
+        })
+        .unwrap_err();
+        assert_eq!(e.is::<DurabilityUncertain>(), uncertain, "{e:?}");
+        assert_eq!(attempts, 1);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "s3-tables")]
+#[test]
+fn s3_tables_cas_and_maintenance() -> Result<()> {
+    use goose_iceberg_catalog::s3_tables::AwsCredentials;
+    use goose_iceberg_catalog::s3_tables::S3TablesCatalog;
+    use goose_iceberg_catalog::s3_tables::S3TablesConfig;
+    use sha2::Digest;
+    use sha2::Sha256;
+    let store = Arc::new(Store::default());
+    let t = table("long")?;
+    let bytes = t.to_bytes()?;
+    let original = format!("{ROOT}/metadata/old.metadata.json");
+    store.put(&original, &bytes)?;
+    let path = format!(
+        "{ROOT}/metadata/{}.metadata.json",
+        hex::encode(Sha256::digest(&bytes))
+    );
+    let read = (
+        200,
+        json!({"versionToken":"old","metadataLocation":original,"warehouseLocation":ROOT}),
+    );
+    let server = Server::start(vec![
+        read.clone(),
+        (200, json!({"versionToken":"new","metadataLocation":path})),
+        read.clone(),
+        (409, json!({"__type":"ConflictException"})),
+        (204, json!({})),
+        (0, json!({})),
+        (403, json!({})),
+        (500, json!({})),
+        read,
+        (204, json!({})),
+    ])?;
+    let config = S3TablesConfig {
+        table_bucket_arn: "arn:aws:s3tables:us-east-1:123456789012:bucket/lake".into(),
+        namespace: "ns".into(),
+        name: "tbl".into(),
+        warehouse_location: format!("{ROOT}/"),
+        endpoint: Some(server.endpoint.clone()),
+        managed_compaction: true,
+    };
+    let mut catalog = S3TablesCatalog::new(
+        config,
+        AwsCredentials {
+            access_key_id: "EXAMPLE".into(),
+            secret_access_key: "secret".into(),
+            session_token: Some("session+/=".into()),
+        },
+        store.clone(),
+    )?;
+    assert_eq!(catalog.location(), ROOT);
+    assert!(catalog.same_location(&format!("{ROOT}//"))?);
+    assert!(!catalog.same_location(&format!("{ROOT}/other"))?);
+    for expected in [
+        CommitOutcome::Published("new".into()),
+        CommitOutcome::Conflict,
+    ] {
+        assert_eq!(
+            commit(&catalog, CommitRequirement::Version("old"), &t)?,
+            expected
+        );
+    }
+    assert_eq!(store.get(&path)?, bytes);
+    catalog.put_table_maintenance_configuration(false)?;
+    let fixed = table("fixed[16]")?;
+    assert!(
+        catalog
+            .compare_and_swap(Some("old"), &fixed.to_bytes()?)
+            .unwrap_err()
+            .to_string()
+            .contains("compaction")
+    );
+    for uncertain in [true, false, true] {
+        let e = catalog.compare_and_swap(Some("old"), &bytes).unwrap_err();
+        assert_eq!(e.is::<DurabilityUncertain>(), uncertain);
+    }
+    catalog.put_table_maintenance_configuration(true)?;
+    for i in 0..10 {
+        let r = server.next();
+        let get = matches!(i, 0 | 2 | 8);
+        let method = if get { "GET" } else { "PUT" };
+        let suffix = if matches!(i, 4 | 9) {
+            "maintenance/icebergCompaction"
+        } else {
+            "metadata-location"
+        };
+        assert_eq!(
+            r.line,
+            format!(
+                "{method} /tables/arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Flake/ns/tbl/{suffix} HTTP/1.1"
+            )
+        );
+        let date = &r.headers["x-amz-date"];
+        assert_eq!(date.len(), 16);
+        assert!(date.ends_with('Z') && date.as_bytes()[8] == b'T');
+        let signed = if get { "" } else { "content-type;" };
+        let prefix = format!(
+            "AWS4-HMAC-SHA256 Credential=EXAMPLE/{}/us-east-1/s3tables/aws4_request, SignedHeaders={signed}host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=",
+            &date[..8]
+        );
+        let sig = r.headers["authorization"].strip_prefix(&prefix).unwrap();
+        assert!(sig.len() == 64 && sig.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(r.headers["x-amz-security-token"], "session+/=");
+        let payload = if get {
+            vec![]
+        } else {
+            serde_json::to_vec(&r.body)?
+        };
+        assert_eq!(
+            r.headers["x-amz-content-sha256"],
+            hex::encode(Sha256::digest(payload))
+        );
+        if !get {
+            if matches!(i, 4 | 9) {
+                assert_eq!(
+                    r.body["value"]["status"],
+                    if i == 4 { "disabled" } else { "enabled" }
+                );
+            } else {
+                assert_eq!(
+                    r.body,
+                    json!({"versionToken":"old","metadataLocation":path})
+                );
+            }
+        }
+    }
+    Ok(())
+}

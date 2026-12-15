@@ -19,4 +19,4 @@ COPY . .
 
 ENV CARGO_INCREMENTAL=0
 ENV CARGO_PROFILE_DEV_DEBUG=0
-RUN cargo build --locked --workspace --release
+RUN cargo build --locked --workspace --all-features --release

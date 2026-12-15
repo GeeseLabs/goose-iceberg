@@ -32,6 +32,7 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 mod visibility;
+mod writer;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -73,6 +74,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 pub use visibility::*;
+pub use writer::*;
 
 fn data_type(ty: &str) -> Result<DataType> {
     use DataType::*;
