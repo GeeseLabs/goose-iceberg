@@ -940,3 +940,211 @@ fn position_provenance_preserves_partition_values_across_promotions() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn column_stats_and_partition_summaries_round_trip() -> Result<()> {
+    for version in [2u8, 3u8] {
+        let mut t = TableMetadata::new(
+            version,
+            "75571def-3975-4f2e-aa05-6c6c2c553372",
+            "s3://bucket/warehouse",
+            1,
+            &[
+                Field::new(1, "value", "long", true),
+                Field::new(2, "tag", "string", false),
+            ],
+        )?;
+        let mut meta = t.json().clone();
+        meta["partition-specs"] = json!([
+            {"spec-id": 0, "fields": []},
+            {"spec-id": 1, "fields": [
+                {"source-id": 1, "field-id": 1000, "name": "value_part", "transform": "identity"},
+                {"source-id": 2, "field-id": 1001, "name": "tag_part", "transform": "identity"}
+            ]}
+        ]);
+        meta["last-partition-id"] = json!(1001);
+        t = TableMetadata::validate(meta)?;
+        let mut s = snap(1);
+        let mut with_stats = data(1);
+        with_stats.spec_id = 1;
+        with_stats.partition = [
+            ("value_part".into(), Literal::Long(10)),
+            ("tag_part".into(), Literal::Null),
+        ]
+        .into();
+        with_stats.stats = ColumnStats {
+            column_sizes: [(1, 128), (2, 256)].into(),
+            value_counts: [(1, 2), (2, 2)].into(),
+            null_value_counts: [(1, 0), (2, 1)].into(),
+            nan_value_counts: [(2, 0)].into(),
+            lower_bounds: [(1, 10i64.to_le_bytes().to_vec()), (2, b"alpha".to_vec())].into(),
+            upper_bounds: [(1, 99i64.to_le_bytes().to_vec()), (2, b"omega".to_vec())].into(),
+        };
+        let mut without_stats = data(1);
+        without_stats.path = "s3://bucket/data/1b".into();
+        without_stats.spec_id = 1;
+        without_stats.partition = [
+            ("value_part".into(), Literal::Long(10)),
+            ("tag_part".into(), Literal::Null),
+        ]
+        .into();
+        let (mut m1, body1) = encode_manifest(
+            &t,
+            &s,
+            "s3://bucket/metadata/m1.avro".into(),
+            &[with_stats.clone(), without_stats.clone()],
+            &[],
+            [11; 16],
+        )?;
+        let mut other = data(1);
+        other.path = "s3://bucket/data/1c".into();
+        let (mut m2, body2) = encode_manifest(
+            &t,
+            &s,
+            "s3://bucket/metadata/m2.avro".into(),
+            std::slice::from_ref(&other),
+            &[],
+            [12; 16],
+        )?;
+        // Manifest without any stats omits optional stat columns from Avro schema.
+        let m2_avro = ExternalAvro::read(&body2)?;
+        assert!(
+            !m2_avro.schema.to_string().contains("lower_bounds"),
+            "manifests without stats must stay compact"
+        );
+
+        m1.partitions = Some(vec![
+            PartitionFieldSummary {
+                contains_null: false,
+                contains_nan: Some(false),
+                lower_bound: Some(10i64.to_le_bytes().to_vec()),
+                upper_bound: Some(10i64.to_le_bytes().to_vec()),
+            },
+            PartitionFieldSummary {
+                contains_null: true,
+                contains_nan: None,
+                lower_bound: None,
+                upper_bound: None,
+            },
+        ]);
+        m2.partitions = Some(vec![]);
+
+        let mut list = [m1, m2];
+        allocate_list(&t, &mut s, &mut list)?;
+        t = t.with_snapshot(&s)?;
+        let list_bytes = encode_list(&s, &list, [13; 16])?;
+        let decoded_list = decode_list(&s, &list_bytes)?;
+        assert_eq!(decoded_list, list);
+
+        // Single-manifest lazy decoding works without supplying pruned manifests.
+        let single1 = decode_manifest_one(&t, &s, &decoded_list[0], &body1)?;
+        assert_eq!(single1.writer_schema_id, 0);
+        assert_eq!(single1.entries.len(), 2);
+        assert_eq!(single1.entries[0].stats, with_stats.stats);
+        assert!(single1.entries[1].stats.is_empty());
+        if version == 3 {
+            assert_eq!(single1.entries[0].first_row, Some(0));
+            assert_eq!(single1.entries[1].first_row, Some(2));
+        }
+
+        // Mismatched partition summary count is rejected.
+        let mut wrong_summaries = decoded_list[0].clone();
+        wrong_summaries.partitions = Some(vec![]);
+        assert!(decode_manifest_one(&t, &s, &wrong_summaries, &body1).is_err());
+
+        let single2 = decode_manifest_one(&t, &s, &decoded_list[1], &body2)?;
+        assert_eq!(single2.entries.len(), 1);
+        assert!(single2.entries[0].stats.is_empty());
+        if version == 3 {
+            assert_eq!(single2.entries[0].first_row, Some(4));
+        }
+
+        // Full snapshot decode matches single-manifest decodes.
+        let all = decode(
+            &t,
+            &s,
+            &list_bytes,
+            &[
+                (decoded_list[0].manifest_path.clone(), body1),
+                (decoded_list[1].manifest_path.clone(), body2),
+            ]
+            .into(),
+        )?;
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].stats, with_stats.stats);
+        assert!(all[1].stats.is_empty());
+        assert!(all[2].stats.is_empty());
+
+        // Provenance strips optional stats so rewrites remain compatible.
+        let mut stripped = with_stats.clone();
+        stripped.stats = ColumnStats::default();
+        assert_eq!(with_stats.provenance()?, stripped.provenance()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn column_stats_and_single_decode_reject_invalid_inputs() -> Result<()> {
+    let mut t = table(3)?;
+    let mut s = snap(1);
+
+    // Reject negative field ID and > i64::MAX metric on encode.
+    let mut bad_id = data(1);
+    bad_id.stats.column_sizes.insert(-1, 10);
+    assert!(encode_manifest(&t, &s, "m".into(), &[bad_id], &[], [1; 16]).is_err());
+
+    let mut bad_val = data(1);
+    bad_val.stats.value_counts.insert(1, (i64::MAX as u64) + 1);
+    assert!(encode_manifest(&t, &s, "m".into(), &[bad_val], &[], [1; 16]).is_err());
+
+    // Build a valid stats manifest, then corrupt Avro maps with duplicate keys and negative counts.
+    let mut good = data(1);
+    good.stats.column_sizes.insert(1, 64);
+    let (mut m, body) = encode_manifest(&t, &s, "m".into(), &[good], &[], [2; 16])?;
+    let mut list = [m.clone()];
+    allocate_list(&t, &mut s, &mut list)?;
+    m = list[0].clone();
+    t = t.with_snapshot(&s)?;
+
+    // Reject wrong manifest_length and invalid descriptor in decode_manifest_one.
+    let mut bad_len = m.clone();
+    bad_len.manifest_length += 1;
+    assert!(decode_manifest_one(&t, &s, &bad_len, &body).is_err());
+
+    let mut missing_row_id = m.clone();
+    missing_row_id.first_row_id = None;
+    assert!(decode_manifest_one(&t, &s, &missing_row_id, &body).is_err());
+
+    // Duplicate key in column_sizes Avro map must fail.
+    let mut dup = ExternalAvro::read(&body)?;
+    let pair = Avro::Record(vec![
+        ("key".into(), Avro::Int(1)),
+        ("value".into(), Avro::Long(64)),
+    ]);
+    *avro_field(avro_field(&mut dup.rows[0], "data_file"), "column_sizes") =
+        Avro::Union(1, Box::new(Avro::Array(vec![pair.clone(), pair])));
+    let dup_bytes = dup.write(Codec::Null)?;
+    let mut dup_m = m.clone();
+    dup_m.manifest_length = dup_bytes.len() as u64;
+    assert!(decode_manifest_one(&t, &s, &dup_m, &dup_bytes).is_err());
+
+    // Negative count in column_sizes Avro map must fail.
+    let mut neg = ExternalAvro::read(&body)?;
+    let neg_pair = Avro::Record(vec![
+        ("key".into(), Avro::Int(1)),
+        ("value".into(), Avro::Long(-5)),
+    ]);
+    *avro_field(avro_field(&mut neg.rows[0], "data_file"), "column_sizes") =
+        Avro::Union(1, Box::new(Avro::Array(vec![neg_pair])));
+    let neg_bytes = neg.write(Codec::Null)?;
+    let mut neg_m = m.clone();
+    neg_m.manifest_length = neg_bytes.len() as u64;
+    assert!(decode_manifest_one(&t, &s, &neg_m, &neg_bytes).is_err());
+
+    // Omitting partitions on all manifests keeps manifest-list schema compact.
+    let compact_list = encode_list(&s, &[m], [3; 16])?;
+    let list_avro = ExternalAvro::read(&compact_list)?;
+    assert!(!list_avro.schema.to_string().contains("partitions"));
+    assert_eq!(decode_list(&s, &compact_list)?[0].partitions, None);
+    Ok(())
+}

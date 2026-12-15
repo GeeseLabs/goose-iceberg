@@ -25,11 +25,14 @@ use serde_json::Value;
 use serde_json::json;
 
 mod partition;
+mod stats;
 use apache_avro::Schema;
 use apache_avro::schema::NamesRef;
 use apache_avro::schema::ResolvedSchema;
 use apache_avro::types::Value as Datum;
 use partition::PartitionField;
+pub use stats::ColumnStats;
+pub use stats::PartitionFieldSummary;
 
 use crate::Literal;
 use crate::Snapshot;
@@ -48,8 +51,14 @@ impl Avro {
         self.0.push(x as u8);
     }
     fn string(&mut self, s: &str) {
-        self.long(s.len() as u64);
-        self.0.extend(s.as_bytes());
+        self.bytes(s.as_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.long(b.len() as u64);
+        self.0.extend(b);
+    }
+    fn bool(&mut self, v: bool) {
+        self.0.push(u8::from(v));
     }
     fn optional(&mut self, n: Option<u64>) {
         self.long(n.is_some() as u64);
@@ -93,7 +102,7 @@ fn opt(id: u32, name: &str, ty: &str) -> Value {
 fn record(name: &str, fields: Vec<Value>) -> Value {
     json!({"type":"record","name":name,"fields":fields})
 }
-fn entry_schema(v3: bool, partition: Vec<Value>) -> Value {
+fn entry_schema(v3: bool, partition: Vec<Value>, with_stats: bool) -> Value {
     let mut fields = vec![
         field(134, "content", "int"),
         field(100, "file_path", "string"),
@@ -114,6 +123,9 @@ fn entry_schema(v3: bool, partition: Vec<Value>) -> Value {
             opt(145, "content_size_in_bytes", "long"),
         ])
     }
+    if with_stats {
+        fields.extend(stats::entry_stats_fields());
+    }
     record(
         "manifest_entry",
         vec![
@@ -125,7 +137,7 @@ fn entry_schema(v3: bool, partition: Vec<Value>) -> Value {
         ],
     )
 }
-fn list_schema(v3: bool) -> Value {
+fn list_schema(v3: bool, with_partitions: bool) -> Value {
     let mut fields = vec![
         field(500, "manifest_path", "string"),
         field(501, "manifest_length", "long"),
@@ -143,6 +155,9 @@ fn list_schema(v3: bool) -> Value {
     ];
     if v3 {
         fields.push(opt(520, "first_row_id", "long"))
+    }
+    if with_partitions {
+        fields.push(stats::list_partitions_field());
     }
     record("manifest_file", fields)
 }
@@ -462,6 +477,8 @@ pub struct Entry {
     pub offset: Option<u64>,
     pub length: Option<u64>,
     pub equality_ids: Vec<i32>,
+    /// Optional column-level metrics and min/max bounds for pruning.
+    pub stats: ColumnStats,
 }
 
 impl Entry {
@@ -474,6 +491,7 @@ impl Entry {
         file.reference = self.reference.as_deref().map(object_key).transpose()?;
         file.pre_upgrade = false;
         file.first_row = None;
+        file.stats = ColumnStats::default();
         // Decimal literals are already unscaled integers. Schema evolution
         // requires the scale to stay fixed when precision increases.
         for value in file.partition.values_mut() {
@@ -496,7 +514,7 @@ fn partition_spec(table: &Table, id: i32) -> Result<&Value> {
         .context("unknown partition spec")
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestFile {
     pub manifest_path: String,
     pub manifest_length: u64,
@@ -512,6 +530,27 @@ pub struct ManifestFile {
     pub existing_rows_count: u64,
     pub deleted_rows_count: u64,
     pub first_row_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitions: Option<Vec<PartitionFieldSummary>>,
+}
+
+fn validate_manifest_descriptor(snap: &Snapshot, m: &ManifestFile, v3: bool) -> Result<()> {
+    ensure!(
+        m.manifest_length > 0
+            && m.partition_spec_id >= 0
+            && m.content <= 1
+            && m.min_sequence_number <= m.sequence_number
+            && m.sequence_number <= snap.sequence_number
+            && m.added_snapshot_id > 0
+            && (m.sequence_number == snap.sequence_number)
+                == (m.added_snapshot_id == snap.snapshot_id),
+        "invalid manifest descriptor"
+    );
+    ensure!(
+        m.first_row_id.is_some() == (v3 && m.content == 0),
+        "invalid manifest first row"
+    );
+    Ok(())
 }
 
 pub fn decode_list(snap: &Snapshot, bytes: &[u8]) -> Result<Vec<ManifestFile>> {
@@ -538,26 +577,17 @@ pub fn decode_list(snap: &Snapshot, bytes: &[u8]) -> Result<Vec<ManifestFile>> {
     }
 
     let mut paths = BTreeSet::new();
-    list.records(list_schema(v3))?
+    list.records(list_schema(v3, false))?
         .into_iter()
-        .map(|v| {
-            let m: ManifestFile = serde_json::from_value(Value::try_from(v)?)?;
+        .map(|mut v| {
+            let partitions = stats::read_partition_summaries(&mut v)?;
+            let mut m: ManifestFile = serde_json::from_value(Value::try_from(v)?)?;
+            m.partitions = partitions;
             ensure!(
-                paths.insert(object_key(&m.manifest_path)?)
-                    && m.manifest_length > 0
-                    && m.partition_spec_id >= 0
-                    && m.content <= 1
-                    && m.min_sequence_number <= m.sequence_number
-                    && m.sequence_number <= snap.sequence_number
-                    && m.added_snapshot_id > 0
-                    && (m.sequence_number == snap.sequence_number)
-                        == (m.added_snapshot_id == snap.snapshot_id),
+                paths.insert(object_key(&m.manifest_path)?),
                 "invalid manifest descriptor"
             );
-            ensure!(
-                m.first_row_id.is_some() == (v3 && m.content == 0),
-                "invalid manifest first row"
-            );
+            validate_manifest_descriptor(snap, &m, v3)?;
             Ok(m)
         })
         .collect()
@@ -818,6 +848,312 @@ pub struct DecodedSnapshot {
     added_data: BTreeMap<String, i32>,
 }
 
+/// Decoded entries and validation metadata for a single Iceberg manifest file.
+pub struct DecodedManifest {
+    pub entries: Vec<Entry>,
+    pub writer_schema_id: i32,
+    added_data: BTreeMap<String, i32>,
+    formats: BTreeMap<String, (bool, u64)>,
+    dv_targets: BTreeSet<String>,
+    paths: BTreeSet<(String, Option<u64>)>,
+    ranges: Vec<(u64, u64)>,
+    first_assigned_in_range: Option<u64>,
+    last_assigned_end: Option<u64>,
+}
+
+/// Decode and validate a single manifest file against its manifest-list descriptor.
+///
+/// Callers that prune manifests from [`decode_list`] can fetch only surviving
+/// manifest objects and pass each one here independently.
+pub fn decode_manifest_one(
+    table: &Table,
+    snap: &Snapshot,
+    m: &ManifestFile,
+    bytes: &[u8],
+) -> Result<DecodedManifest> {
+    let allocation = snap.allocation()?;
+    let v3 = allocation.is_some();
+    ensure!(!v3 || table.format() == 3, "unexpected row IDs");
+    validate_manifest_descriptor(snap, m, v3)?;
+    ensure!(
+        bytes.len() as u64 == m.manifest_length,
+        "incorrect manifest length"
+    );
+    let spec = partition_spec(table, m.partition_spec_id)?;
+    ensure!(
+        m.partitions
+            .as_ref()
+            .is_none_or(|p| p.len() == spec["fields"].as_array().unwrap().len()),
+        "partition summary count mismatch"
+    );
+    let seq = m.sequence_number;
+    let min_seq = m.min_sequence_number;
+    let added = m.added_snapshot_id;
+    let kind = m.content;
+    ensure!(
+        table
+            .snapshots
+            .get(&added)
+            .is_none_or(|s| s.sequence_number == seq),
+        "invalid manifest snapshot"
+    );
+    let manifest = Container::open(bytes)?;
+    let (manifest_v3, writer_schema) = manifest_header(table, &manifest, kind, spec)?;
+    let writer_id = writer_schema["schema-id"].as_i64().unwrap() as i32;
+    // A rewrite uses its creating snapshot's schema even when every
+    // file is EXISTING and retains its original writer.
+    if kind == 0 && added == snap.snapshot_id {
+        ensure!(
+            snap.schema_id.is_none_or(|declared| declared == writer_id),
+            "snapshot {} disagrees with data writer schema {writer_id}",
+            snap.snapshot_id
+        );
+    }
+    ensure!(!manifest_v3 || v3, "v3 manifest in old snapshot");
+    let mut live_min = seq;
+    let mut alloc = m.first_row_id;
+    let mut local_cursor = allocation.as_ref().map_or(0, |range| range.start);
+    if let Some(first) = alloc {
+        let range = allocation.as_ref().context("unexpected row ID")?;
+        ensure!(
+            first <= range.end && (added != snap.snapshot_id || first >= range.start),
+            "manifest outside snapshot allocation"
+        );
+        if added == snap.snapshot_id {
+            local_cursor = first;
+        }
+    }
+    let mut entries = Vec::new();
+    let mut added_data = BTreeMap::new();
+    let mut paths = BTreeSet::new();
+    let mut formats = BTreeMap::new();
+    let mut dv_targets = BTreeSet::new();
+    let mut ranges = Vec::new();
+    let mut first_assigned_in_range = None;
+    let mut last_assigned_end = None;
+    let mut files = [0u64; 3];
+    let mut rows = [0u64; 3];
+    let partition = PartitionField::resolve(table, writer_schema, spec)?;
+    let schema = entry_schema(
+        manifest_v3,
+        partition.iter().map(|f| f.schema.clone()).collect(),
+        false,
+    );
+    for mut datum in manifest.records(schema)? {
+        let values = partition::read(&mut datum, &partition)?;
+        let entry_stats = stats::read_entry_stats(&mut datum)?;
+        let e = Value::try_from(datum)?;
+        let status = usize::try_from(number(&e, "status")?)?;
+        ensure!(status <= 2, "invalid entry status");
+        let d = &e["data_file"];
+        let count = number(d, "record_count")?;
+        files[status] += 1;
+        rows[status] = rows[status]
+            .checked_add(count)
+            .context("row count overflow")?;
+        let content = number(d, "content")?;
+        ensure!(
+            content <= 2 && kind == content.min(1),
+            "invalid entry content"
+        );
+        let inherit = |name: &str| -> Result<u64> {
+            if status == 1 && e[name].is_null() {
+                Ok(seq)
+            } else {
+                number(&e, name)
+            }
+        };
+        let sequence = inherit("sequence_number")?;
+        let file_sequence = inherit("file_sequence_number")?;
+        ensure!(
+            sequence <= file_sequence && file_sequence <= seq,
+            "invalid sequence"
+        );
+        // Snapshot inheritance is independent of the sequence rules.
+        let snapshot = if e["snapshot_id"].is_null() {
+            added
+        } else {
+            e["snapshot_id"]
+                .as_i64()
+                .context("invalid entry snapshot")?
+        };
+        ensure!(
+            snapshot > 0
+                && (status == 0 || snapshot == added)
+                && (status != 1 || file_sequence == seq)
+                && (content != 0 || status != 0 || file_sequence < seq),
+            "invalid entry snapshot or file sequence"
+        );
+        if status == 2 {
+            continue;
+        }
+        live_min = live_min.min(sequence);
+        let path = string(d, "file_path")?.to_owned();
+        ensure!(!path.is_empty(), "missing file path");
+        let offset: Option<u64> = serde_json::from_value(d["content_offset"].clone())?;
+        let length: Option<u64> = serde_json::from_value(d["content_size_in_bytes"].clone())?;
+        let reference: Option<String> = serde_json::from_value(d["referenced_data_file"].clone())?;
+        ensure!(
+            reference
+                .as_ref()
+                .is_none_or(|r| content == 1 && !r.is_empty()),
+            "unexpected delete reference"
+        );
+        match string(d, "file_format")?.to_ascii_uppercase().as_str() {
+            "PARQUET" => {
+                ensure!(
+                    offset.is_none() && length.is_none(),
+                    "invalid Parquet descriptor"
+                );
+                if content == 1 {
+                    // The file sequence identifies the original v2 snapshot.
+                    // A v3 rewrite can only list that file as EXISTING.
+                    ensure!(
+                        table.snapshots.get(&snapshot).is_none_or(
+                            |s| s.first_row_id.is_none() && s.sequence_number == file_sequence
+                        ) && (status == 1 || (snapshot != added && file_sequence < seq))
+                            && if manifest_v3 {
+                                status == 0
+                            } else {
+                                (!v3 || added != snap.snapshot_id)
+                                    && table
+                                        .snapshots
+                                        .get(&added)
+                                        .is_none_or(|s| s.first_row_id.is_none())
+                            },
+                        "invalid Parquet descriptor for legacy position delete"
+                    );
+                }
+            }
+            "PUFFIN" => ensure!(
+                table.format() == 3
+                    && content == 1
+                    && offset.is_some_and(|n| n >= 4)
+                    && length.is_some_and(|n| n >= 20)
+                    && offset
+                        .unwrap()
+                        .checked_add(length.unwrap())
+                        .is_some_and(|end| end <= d["file_size_in_bytes"].as_u64().unwrap_or(0))
+                    && reference.as_ref().is_some_and(|p| !p.is_empty()),
+                "invalid DV descriptor"
+            ),
+            _ => anyhow::bail!("unsupported file format"),
+        }
+        if let (Some(_), Some(target)) = (offset, &reference) {
+            ensure!(
+                dv_targets.insert(object_key(target)?),
+                "duplicate deletion vector; merge positions into one replacement"
+            );
+        }
+        let key = object_key(&path)?;
+        let size = number(d, "file_size_in_bytes")?;
+        ensure!(
+            size > 0
+                && formats
+                    .insert(key.clone(), (offset.is_some(), size))
+                    .is_none_or(|v| v == (true, size) && offset.is_some()),
+            "inconsistent live file"
+        );
+        if content == 0 && status == 1 {
+            added_data.insert(key.clone(), writer_id);
+        }
+        ensure!(paths.insert((key, offset)), "duplicate live file");
+        let mut first_row: Option<u64> = serde_json::from_value(d["first_row_id"].clone())?;
+        ensure!(
+            first_row.is_none() || content == 0,
+            "row ID on a delete file"
+        );
+        ensure!(
+            content == 2 || d["equality_ids"].is_null(),
+            "unexpected equality IDs"
+        );
+        if content == 2 {
+            let ids: Vec<i32> = serde_json::from_value(d["equality_ids"].clone())?;
+            crate::deletes::equality_fields(table, &ids)?;
+        }
+        let needs_inheritance = content == 0 && first_row.is_none();
+        if needs_inheritance && let Some(next) = alloc {
+            first_row = Some(next);
+            alloc = Some(next.checked_add(count).context("row ID overflow")?);
+        }
+        if let Some(first) = first_row {
+            let end = first.checked_add(count).context("row ID overflow")?;
+            let range = allocation.as_ref().context("unexpected row IDs")?;
+            // Retained files can predate this reservation. New files and
+            // files first assigned IDs on upgrade must fit inside it.
+            let assigned_here = added == snap.snapshot_id && (status == 1 || needs_inheritance);
+            ensure!(
+                end <= range.end
+                    && (first >= range.start || (!assigned_here && end <= range.start)),
+                "data file outside snapshot row ID range"
+            );
+            if first >= range.start && count > 0 {
+                ensure!(first >= local_cursor, "file allocations out of list order");
+                first_assigned_in_range.get_or_insert(first);
+                local_cursor = end;
+                last_assigned_end = Some(end);
+            }
+            if count > 0 {
+                ranges.push((first, end));
+            }
+        }
+        entries.push(Entry {
+            spec_id: m.partition_spec_id,
+            partition: values,
+            path,
+            count,
+            size,
+            snapshot,
+            sequence,
+            file_sequence,
+            first_row,
+            pre_upgrade: table.format() == 3 && !v3,
+            content,
+            reference,
+            offset,
+            length,
+            equality_ids: if content == 2 {
+                serde_json::from_value(d["equality_ids"].clone())?
+            } else {
+                vec![]
+            },
+            stats: entry_stats,
+        });
+    }
+    ensure!(min_seq == live_min, "incorrect minimum manifest sequence");
+    ensure!(
+        files
+            == [
+                u64::from(m.existing_files_count),
+                u64::from(m.added_files_count),
+                u64::from(m.deleted_files_count)
+            ]
+            && rows
+                == [
+                    m.existing_rows_count,
+                    m.added_rows_count,
+                    m.deleted_rows_count
+                ],
+        "manifest counters disagree"
+    );
+    ranges.sort_unstable();
+    ensure!(
+        ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+        "overlapping data file row ID ranges"
+    );
+    Ok(DecodedManifest {
+        entries,
+        writer_schema_id: writer_id,
+        added_data,
+        formats,
+        dv_targets,
+        paths,
+        ranges,
+        first_assigned_in_range,
+        last_assigned_end,
+    })
+}
+
 pub fn decode_with_writers(
     table: &Table,
     snap: &Snapshot,
@@ -838,256 +1174,41 @@ pub fn decode_with_writers(
     for m in decode_list(snap, list)? {
         let manifest = objects.get(&m.manifest_path).context("missing manifest")?;
         digest.update(manifest);
-        ensure!(
-            manifest.len() as u64 == m.manifest_length,
-            "incorrect manifest length"
-        );
-        let spec = partition_spec(table, m.partition_spec_id)?;
-        let seq = m.sequence_number;
-        let min_seq = m.min_sequence_number;
-        let added = m.added_snapshot_id;
-        let kind = m.content;
-        ensure!(
-            table
-                .snapshots
-                .get(&added)
-                .is_none_or(|s| s.sequence_number == seq),
-            "invalid manifest snapshot"
-        );
-        let manifest = Container::open(manifest)?;
-        let (manifest_v3, writer_schema) = manifest_header(table, &manifest, kind, spec)?;
-        let writer_id = writer_schema["schema-id"].as_i64().unwrap() as i32;
-        // A rewrite uses its creating snapshot's schema even when every
-        // file is EXISTING and retains its original writer.
-        if kind == 0 && added == snap.snapshot_id {
+        let decoded = decode_manifest_one(table, snap, &m, manifest)?;
+        // Only the creating snapshot orders a new manifest here.
+        // For retained v2 manifests, order the actual inherited ranges
+        // below. Explicit existing IDs need no reservation, even when
+        // the retained manifest happens to start at this cursor.
+        if m.added_snapshot_id == snap.snapshot_id
+            && let Some(first) = m.first_row_id
+        {
+            ensure!(first >= cursor, "manifest allocations out of list order");
+            cursor = first;
+        }
+        if let Some(first_file) = decoded.first_assigned_in_range {
+            ensure!(first_file >= cursor, "file allocations out of list order");
+            cursor = decoded.last_assigned_end.unwrap();
+        }
+        for target in decoded.dv_targets {
             ensure!(
-                snap.schema_id.is_none_or(|declared| declared == writer_id),
-                "snapshot {} disagrees with data writer schema {writer_id}",
-                snap.snapshot_id
+                dv_targets.insert(target),
+                "duplicate deletion vector; merge positions into one replacement"
             );
         }
-        ensure!(!manifest_v3 || v3, "v3 manifest in old snapshot");
-        let mut live_min = seq;
-        let mut alloc = m.first_row_id;
-        if let Some(first) = alloc {
-            let range = allocation.as_ref().context("unexpected row ID")?;
+        for (key, fmt) in decoded.formats {
             ensure!(
-                first <= range.end && (added != snap.snapshot_id || first >= range.start),
-                "manifest outside snapshot allocation"
-            );
-            // Only the creating snapshot orders a new manifest here.
-            // For retained v2 manifests, order the actual inherited ranges
-            // below. Explicit existing IDs need no reservation, even when
-            // the retained manifest happens to start at this cursor.
-            if added == snap.snapshot_id {
-                ensure!(first >= cursor, "manifest allocations out of list order");
-                cursor = first;
-            }
-        }
-        let mut files = [0u64; 3];
-        let mut rows = [0u64; 3];
-        let partition = PartitionField::resolve(table, writer_schema, spec)?;
-        let schema = entry_schema(
-            manifest_v3,
-            partition.iter().map(|f| f.schema.clone()).collect(),
-        );
-        for mut datum in manifest.records(schema)? {
-            let values = partition::read(&mut datum, &partition)?;
-            let e = Value::try_from(datum)?;
-            let status = usize::try_from(number(&e, "status")?)?;
-            ensure!(status <= 2, "invalid entry status");
-            let d = &e["data_file"];
-            let count = number(d, "record_count")?;
-            files[status] += 1;
-            rows[status] = rows[status]
-                .checked_add(count)
-                .context("row count overflow")?;
-            let content = number(d, "content")?;
-            ensure!(
-                content <= 2 && kind == content.min(1),
-                "invalid entry content"
-            );
-            let inherit = |name: &str| -> Result<u64> {
-                if status == 1 && e[name].is_null() {
-                    Ok(seq)
-                } else {
-                    number(&e, name)
-                }
-            };
-            let sequence = inherit("sequence_number")?;
-            let file_sequence = inherit("file_sequence_number")?;
-            ensure!(
-                sequence <= file_sequence && file_sequence <= seq,
-                "invalid sequence"
-            );
-            // Snapshot inheritance is independent of the sequence rules.
-            let snapshot = if e["snapshot_id"].is_null() {
-                added
-            } else {
-                e["snapshot_id"]
-                    .as_i64()
-                    .context("invalid entry snapshot")?
-            };
-            ensure!(
-                snapshot > 0
-                    && (status == 0 || snapshot == added)
-                    && (status != 1 || file_sequence == seq)
-                    && (content != 0 || status != 0 || file_sequence < seq),
-                "invalid entry snapshot or file sequence"
-            );
-            if status == 2 {
-                continue;
-            }
-            live_min = live_min.min(sequence);
-            let path = string(d, "file_path")?.to_owned();
-            ensure!(!path.is_empty(), "missing file path");
-            let offset: Option<u64> = serde_json::from_value(d["content_offset"].clone())?;
-            let length: Option<u64> = serde_json::from_value(d["content_size_in_bytes"].clone())?;
-            let reference: Option<String> =
-                serde_json::from_value(d["referenced_data_file"].clone())?;
-            ensure!(
-                reference
-                    .as_ref()
-                    .is_none_or(|r| content == 1 && !r.is_empty()),
-                "unexpected delete reference"
-            );
-            match string(d, "file_format")?.to_ascii_uppercase().as_str() {
-                "PARQUET" => {
-                    ensure!(
-                        offset.is_none() && length.is_none(),
-                        "invalid Parquet descriptor"
-                    );
-                    if content == 1 {
-                        // The file sequence identifies the original v2 snapshot.
-                        // A v3 rewrite can only list that file as EXISTING.
-                        ensure!(
-                            table
-                                .snapshots
-                                .get(&snapshot)
-                                .is_none_or(|s| s.first_row_id.is_none()
-                                    && s.sequence_number == file_sequence)
-                                && (status == 1 || (snapshot != added && file_sequence < seq))
-                                && if manifest_v3 {
-                                    status == 0
-                                } else {
-                                    (!v3 || added != snap.snapshot_id)
-                                        && table
-                                            .snapshots
-                                            .get(&added)
-                                            .is_none_or(|s| s.first_row_id.is_none())
-                                },
-                            "invalid Parquet descriptor for legacy position delete"
-                        );
-                    }
-                }
-                "PUFFIN" => ensure!(
-                    table.format() == 3
-                        && content == 1
-                        && offset.is_some_and(|n| n >= 4)
-                        && length.is_some_and(|n| n >= 20)
-                        && offset
-                            .unwrap()
-                            .checked_add(length.unwrap())
-                            .is_some_and(|end| end <= d["file_size_in_bytes"].as_u64().unwrap_or(0))
-                        && reference.as_ref().is_some_and(|p| !p.is_empty()),
-                    "invalid DV descriptor"
-                ),
-                _ => anyhow::bail!("unsupported file format"),
-            }
-            if let (Some(_), Some(target)) = (offset, &reference) {
-                ensure!(
-                    dv_targets.insert(object_key(target)?),
-                    "duplicate deletion vector; merge positions into one replacement"
-                );
-            }
-            let key = object_key(&path)?;
-            let size = number(d, "file_size_in_bytes")?;
-            ensure!(
-                size > 0
-                    && formats
-                        .insert(key.clone(), (offset.is_some(), size))
-                        .is_none_or(|v| v == (true, size) && offset.is_some()),
+                formats
+                    .insert(key, fmt)
+                    .is_none_or(|prev| prev == fmt && fmt.0),
                 "inconsistent live file"
             );
-            if content == 0 && status == 1 {
-                added_data.insert(key.clone(), writer_id);
-            }
-            ensure!(paths.insert((key, offset)), "duplicate live file");
-            let mut first_row: Option<u64> = serde_json::from_value(d["first_row_id"].clone())?;
-            ensure!(
-                first_row.is_none() || content == 0,
-                "row ID on a delete file"
-            );
-            ensure!(
-                content == 2 || d["equality_ids"].is_null(),
-                "unexpected equality IDs"
-            );
-            if content == 2 {
-                let ids: Vec<i32> = serde_json::from_value(d["equality_ids"].clone())?;
-                crate::deletes::equality_fields(table, &ids)?;
-            }
-            let needs_inheritance = content == 0 && first_row.is_none();
-            if needs_inheritance && let Some(next) = alloc {
-                first_row = Some(next);
-                alloc = Some(next.checked_add(count).context("row ID overflow")?);
-            }
-            if let Some(first) = first_row {
-                let end = first.checked_add(count).context("row ID overflow")?;
-                let range = allocation.as_ref().context("unexpected row IDs")?;
-                // Retained files can predate this reservation. New files and
-                // files first assigned IDs on upgrade must fit inside it.
-                let assigned_here = added == snap.snapshot_id && (status == 1 || needs_inheritance);
-                ensure!(
-                    end <= range.end
-                        && (first >= range.start || (!assigned_here && end <= range.start)),
-                    "data file outside snapshot row ID range"
-                );
-                if first >= range.start && count > 0 {
-                    ensure!(first >= cursor, "file allocations out of list order");
-                    cursor = end;
-                }
-                if count > 0 {
-                    ranges.push((first, end));
-                }
-            }
-            entries.push(Entry {
-                spec_id: m.partition_spec_id,
-                partition: values,
-                path,
-                count,
-                size,
-                snapshot,
-                sequence,
-                file_sequence,
-                first_row,
-                pre_upgrade: table.format() == 3 && !v3,
-                content,
-                reference,
-                offset,
-                length,
-                equality_ids: if content == 2 {
-                    serde_json::from_value(d["equality_ids"].clone())?
-                } else {
-                    vec![]
-                },
-            });
         }
-        ensure!(min_seq == live_min, "incorrect minimum manifest sequence");
-        ensure!(
-            files
-                == [
-                    u64::from(m.existing_files_count),
-                    u64::from(m.added_files_count),
-                    u64::from(m.deleted_files_count)
-                ]
-                && rows
-                    == [
-                        m.existing_rows_count,
-                        m.added_rows_count,
-                        m.deleted_rows_count
-                    ],
-            "manifest counters disagree"
-        );
+        for path_key in decoded.paths {
+            ensure!(paths.insert(path_key), "duplicate live file");
+        }
+        added_data.extend(decoded.added_data);
+        ranges.extend(decoded.ranges);
+        entries.extend(decoded.entries);
     }
     ranges.sort_unstable();
     ensure!(
@@ -1126,6 +1247,7 @@ pub fn encode_manifest(
     let kind = if delete { "deletes" } else { "data" };
     let v3 = table.format() == 3;
     let version = table.format().to_string();
+    let with_stats = live.iter().chain(removed).any(|e| !e.stats.is_empty());
     let mut body = Avro::default();
     let mut files = [0; 3];
     let mut rows = [0u64; 3];
@@ -1233,10 +1355,13 @@ pub fn encode_manifest(
             body.optional(entry.offset);
             body.optional(entry.length);
         }
+        if with_stats {
+            stats::write_entry_stats(&mut body, &entry.stats)?;
+        }
     }
     ensure!(body.0.len() <= 16 << 20, "manifest block exceeds 16 MiB");
     let data = body.file(
-        entry_schema(v3, partition::writer_schema(partition)),
+        entry_schema(v3, partition::writer_schema(partition), with_stats),
         &[
             ("schema", table.schema().to_string()),
             ("schema-id", table.schema_id().to_string()),
@@ -1265,6 +1390,7 @@ pub fn encode_manifest(
             existing_rows_count: rows[0],
             deleted_rows_count: rows[2],
             first_row_id: None,
+            partitions: None,
         },
         data,
     ))
@@ -1309,6 +1435,7 @@ pub fn encode_list(
 ) -> Result<Vec<u8>> {
     let mut list = Avro::default();
     let v3 = snapshot.allocation()?.is_some();
+    let with_partitions = manifests.iter().any(|m| m.partitions.is_some());
     let version = if v3 { "3" } else { "2" }.to_owned();
     let n = manifests.len() as u64;
     for m in manifests {
@@ -1336,9 +1463,12 @@ pub fn encode_list(
         if v3 {
             list.optional(m.first_row_id)
         }
+        if with_partitions {
+            stats::write_partition_summaries(&mut list, m.partitions.as_deref());
+        }
     }
     let bytes = list.file(
-        list_schema(v3),
+        list_schema(v3, with_partitions),
         &[
             ("snapshot-id", snapshot.snapshot_id.to_string()),
             (

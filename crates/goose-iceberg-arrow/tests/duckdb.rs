@@ -323,10 +323,101 @@ fn native_iceberg_scan() -> Result<()> {
     eq.publish("delete", &[])?;
     eq.check(json!([[10], [30]]))?;
 
+    let mut stats_v3 = Fixture::new(dir.path().join("stats_v3"), 3)?;
+    let mut meta = stats_v3.table.json().clone();
+    meta["last-column-id"] = json!(2);
+    meta["schemas"][0]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(Field::new(2, "score", "long", true)));
+    meta["partition-specs"] = json!([{
+        "spec-id": 0,
+        "fields": [{"source-id": 1, "field-id": 1000, "name": "item", "transform": "identity"}]
+    }]);
+    meta["last-partition-id"] = json!(1000);
+    stats_v3.table = TableMetadata::validate(meta)?;
+    let batch = RecordBatch::try_new(
+        arrow_schema(stats_v3.table.fields())?,
+        vec![
+            Arc::new(Int64Array::from(vec![10, 10])),
+            Arc::new(Int64Array::from(vec![100, 200])),
+        ],
+    )?;
+    let written = write_data_file(
+        stats_v3.table.fields(),
+        &[batch],
+        ParquetCompression::Snappy,
+    )?;
+    let mut entry = stats_v3.put("stats.parquet", &written.bytes)?;
+    entry.count = written.record_count;
+    entry.partition.insert("item".into(), Literal::Long(10));
+    entry.stats = manifest::ColumnStats {
+        column_sizes: [(1, 64), (2, 64)].into(),
+        value_counts: [(1, 2), (2, 2)].into(),
+        null_value_counts: [(1, 0), (2, 0)].into(),
+        nan_value_counts: [(1, 0), (2, 0)].into(),
+        lower_bounds: [
+            (1, 10i64.to_le_bytes().to_vec()),
+            (2, 100i64.to_le_bytes().to_vec()),
+        ]
+        .into(),
+        upper_bounds: [
+            (1, 10i64.to_le_bytes().to_vec()),
+            (2, 200i64.to_le_bytes().to_vec()),
+        ]
+        .into(),
+    };
+    let mut snap = Snapshot {
+        snapshot_id: 1,
+        parent_snapshot_id: None,
+        sequence_number: 1,
+        timestamp_ms: 1700000000001,
+        manifest_list: format!("{}/metadata/snap-1.avro", stats_v3.io.location()),
+        summary: [("operation".into(), "append".into())].into(),
+        schema_id: Some(stats_v3.table.schema_id()),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (mut m, m_bytes) = manifest::encode_manifest(
+        &stats_v3.table,
+        &snap,
+        format!("{}/metadata/snap-1-0.avro", stats_v3.io.location()),
+        &[entry.clone()],
+        &[],
+        [31; 16],
+    )?;
+    m.partitions = Some(vec![manifest::PartitionFieldSummary {
+        contains_null: false,
+        contains_nan: Some(false),
+        lower_bound: Some(10i64.to_le_bytes().to_vec()),
+        upper_bound: Some(10i64.to_le_bytes().to_vec()),
+    }]);
+    stats_v3.storage.put(&m.manifest_path, &m_bytes)?;
+    let mut list = [m];
+    manifest::allocate_list(&stats_v3.table, &mut snap, &mut list)?;
+    stats_v3.storage.put(
+        &snap.manifest_list,
+        &manifest::encode_list(&snap, &list, [32; 16])?,
+    )?;
+    let next_table = stats_v3.table.with_snapshot(&snap)?;
+    assert_eq!(
+        commit(&stats_v3.io, CommitRequirement::Create, &next_table)?,
+        CommitOutcome::Published("1".into())
+    );
+    stats_v3.table = TableMetadata::parse(&stats_v3.io.load()?.unwrap().1)?;
+    stats_v3.live = entries(
+        &stats_v3.io,
+        &stats_v3.table,
+        stats_v3.table.current().unwrap(),
+    )?;
+    assert_eq!(stats_v3.live[0].stats, entry.stats);
+    stats_v3.check(json!([[10, 100, 0, 1], [10, 200, 1, 1]]))?;
+
     let mut checks = v2.checks;
     checks.extend(eq.checks);
     checks.extend(v3.checks);
     checks.extend(upgrade.checks);
+    checks.extend(stats_v3.checks);
     let mut child =
         Command::new(std::env::var_os("DUCKDB_PYTHON").unwrap_or_else(|| "python3".into()))
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/scan.py"))
