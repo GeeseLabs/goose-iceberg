@@ -753,10 +753,12 @@ dependencies = [
  "hmac",
  "percent-encoding",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "time",
+ "uuid",
 ]
 
 [[package]]
