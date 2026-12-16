@@ -255,6 +255,64 @@ fn single_value_bounds_round_trip_and_strict_length_validation() {
     }
     assert_eq!(encode_bound(&Literal::Null), None);
 
+    // Explicit Iceberg Appendix D endianness & two's-complement Decimal boundary checks.
+    assert_eq!(
+        encode_bound(&Literal::Int(0x0102_0304)).unwrap(),
+        [0x04, 0x03, 0x02, 0x01]
+    );
+    assert_eq!(
+        encode_bound(&Literal::Date(0x0102_0304)).unwrap(),
+        [0x04, 0x03, 0x02, 0x01]
+    );
+    assert_eq!(
+        encode_bound(&Literal::Long(0x0102_0304_0506_0708)).unwrap(),
+        [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+    );
+    assert_eq!(
+        encode_bound(&Literal::Float(1.5)).unwrap(),
+        1.5f32.to_le_bytes()
+    );
+    assert_eq!(
+        encode_bound(&Literal::Double(-3.25)).unwrap(),
+        (-3.25f64).to_le_bytes()
+    );
+    assert_eq!(
+        encode_bound(&Literal::Time(0x0102)).unwrap(),
+        0x0102i64.to_le_bytes()
+    );
+    assert_eq!(
+        encode_bound(&Literal::Timestamp(0x0102)).unwrap(),
+        0x0102i64.to_le_bytes()
+    );
+
+    assert_eq!(decimal_to_be_bytes(0), vec![0x00]);
+    assert_eq!(decimal_to_be_bytes(-1), vec![0xff]);
+    assert_eq!(decimal_to_be_bytes(-128), vec![0x80]);
+    assert_eq!(decimal_to_be_bytes(-129), vec![0xff, 0x7f]);
+    assert_eq!(decimal_to_be_bytes(127), vec![0x7f]);
+    assert_eq!(decimal_to_be_bytes(128), vec![0x00, 0x80]);
+    assert_eq!(decimal_from_be_bytes(&[0x00]), Some(0));
+    assert_eq!(decimal_from_be_bytes(&[0xff]), Some(-1));
+    assert_eq!(decimal_from_be_bytes(&[0x80]), Some(-128));
+    assert_eq!(decimal_from_be_bytes(&[0xff, 0x7f]), Some(-129));
+    assert_eq!(decimal_from_be_bytes(&[0x00, 0x80]), Some(128));
+    let min_bytes = decimal_to_be_bytes(i128::MIN);
+    assert_eq!(min_bytes.len(), 16);
+    assert_eq!(min_bytes[0], 0x80);
+    assert_eq!(decimal_from_be_bytes(&min_bytes), Some(i128::MIN));
+    assert_eq!(
+        decimal_from_be_bytes(&decimal_to_be_bytes(i128::MAX)),
+        Some(i128::MAX)
+    );
+    assert_eq!(
+        decode_bound(&[0xff], "decimal(10, 2)"),
+        Some(Literal::Decimal(-1))
+    );
+    assert_eq!(
+        decode_bound(&[0xff, 0x7f], "decimal(10, 2)"),
+        Some(Literal::Decimal(-129))
+    );
+
     // Exact byte length rejections.
     assert_eq!(decode_bound(&[], "boolean"), None);
     assert_eq!(decode_bound(&[1, 0], "boolean"), None);
@@ -355,30 +413,48 @@ fn snapshot_diff_tracks_lineage_data_dvs_and_watermarks() {
         first_row_id: Some(10),
         added_rows: Some(5),
     };
-    let s3_branch = Snapshot {
+    let s3_replace = Snapshot {
         snapshot_id: 3,
-        parent_snapshot_id: Some(1),
+        parent_snapshot_id: Some(2),
         sequence_number: 3,
         timestamp_ms: 1_700_000_000_003,
         manifest_list: "file:///tmp/t/metadata/s3.avro".to_owned(),
+        summary: Summary::from([("operation".to_owned(), "replace".to_owned())]),
+        schema_id: Some(0),
+        first_row_id: Some(15),
+        added_rows: Some(0),
+    };
+    let s4_branch = Snapshot {
+        snapshot_id: 4,
+        parent_snapshot_id: Some(1),
+        sequence_number: 4,
+        timestamp_ms: 1_700_000_000_004,
+        manifest_list: "file:///tmp/t/metadata/s4.avro".to_owned(),
         summary: Summary::from([("operation".to_owned(), "append".to_owned())]),
         schema_id: Some(0),
         first_row_id: Some(15),
         added_rows: Some(5),
     };
-    let linear = base.with_snapshot(&s1).unwrap().with_snapshot(&s2).unwrap();
+    let linear = base
+        .with_snapshot(&s1)
+        .unwrap()
+        .with_snapshot(&s2)
+        .unwrap()
+        .with_snapshot(&s3_replace)
+        .unwrap();
     let mut branched_json = linear.json().clone();
     branched_json["snapshots"]
         .as_array_mut()
         .unwrap()
-        .push(serde_json::to_value(&s3_branch).unwrap());
-    branched_json["last-sequence-number"] = json!(3);
+        .push(serde_json::to_value(&s4_branch).unwrap());
+    branched_json["last-sequence-number"] = json!(4);
     branched_json["next-row-id"] = json!(20);
     let table = TableMetadata::validate(branched_json).unwrap();
 
     assert!(is_ancestor(&table, 1, 2));
+    assert!(is_ancestor(&table, 1, 3));
     assert!(is_ancestor(&table, 2, 2));
-    assert!(!is_ancestor(&table, 2, 3));
+    assert!(!is_ancestor(&table, 2, 4));
 
     let f1 = Entry {
         path: "file:///tmp/t/data/f1.parquet".to_owned(),
@@ -417,9 +493,11 @@ fn snapshot_diff_tracks_lineage_data_dvs_and_watermarks() {
         ..dv_a.clone()
     };
 
-    // Initial load None -> s1
+    // Initial load None -> s1 (never classified as pure replace)
     let init = diff_snapshots(&table, None, &[], 1, std::slice::from_ref(&f1)).unwrap();
     assert!(init.is_append_only());
+    assert!(!init.is_pure_replace());
+    assert_eq!(init.operations, vec!["append"]);
     assert_eq!(init.added_data_files, vec![f1.clone()]);
 
     // s1 -> s2 adds f2 and dv_a
@@ -431,14 +509,15 @@ fn snapshot_diff_tracks_lineage_data_dvs_and_watermarks() {
         &[f1.clone(), f2.clone(), dv_a.clone()],
     )
     .unwrap();
-    assert!(d12.is_ancestor);
     assert!(!d12.is_append_only());
+    assert!(!d12.is_pure_replace());
+    assert_eq!(d12.operations, vec!["overwrite"]);
     assert!(!d12.has_equality_deletes());
     assert_eq!(d12.added_data_files, vec![f2.clone()]);
     assert!(d12.deleted_data_files.is_empty());
     assert_eq!(d12.added_delete_files, vec![dv_a.clone()]);
 
-    // Multi-offset DV in same Puffin file is tracked distinctly + non-ancestor branch detected
+    // Pure compaction step s2 -> s3 (only "replace") is classified as is_pure_replace()
     let d23 = diff_snapshots(
         &table,
         Some(2),
@@ -447,10 +526,26 @@ fn snapshot_diff_tracks_lineage_data_dvs_and_watermarks() {
         &[f1.clone(), dv_b.clone()],
     )
     .unwrap();
-    assert!(!d23.is_ancestor);
-    assert_eq!(d23.deleted_data_files, vec![f2]);
-    assert_eq!(d23.added_delete_files, vec![dv_b]);
-    assert_eq!(d23.deleted_delete_files, vec![dv_a]);
+    assert!(d23.is_pure_replace());
+    assert_eq!(d23.operations, vec!["replace"]);
+    assert_eq!(d23.deleted_data_files, vec![f2.clone()]);
+    assert_eq!(d23.added_delete_files, vec![dv_b.clone()]);
+    assert_eq!(d23.deleted_delete_files, vec![dv_a.clone()]);
+
+    // Mixed range s1 -> s3 (overwrite + replace) MUST NOT be classified as pure replace!
+    let d13 = diff_snapshots(
+        &table,
+        Some(1),
+        std::slice::from_ref(&f1),
+        3,
+        &[f1.clone(), dv_b.clone()],
+    )
+    .unwrap();
+    assert!(!d13.is_pure_replace());
+    assert_eq!(d13.operations, vec!["overwrite", "replace"]);
+
+    // Non-ancestor branch s2 -> s4 MUST fail closed rather than blind-diffing files!
+    assert!(diff_snapshots(&table, Some(2), &[f1.clone(), f2], 4, &[f1.clone(), dv_b]).is_err());
 
     // No-op s2 -> s2
     let noop = diff_snapshots(
@@ -461,5 +556,5 @@ fn snapshot_diff_tracks_lineage_data_dvs_and_watermarks() {
         std::slice::from_ref(&f1),
     )
     .unwrap();
-    assert!(noop.is_empty() && noop.is_ancestor);
+    assert!(noop.is_empty() && noop.operations.is_empty() && !noop.is_pure_replace());
 }
