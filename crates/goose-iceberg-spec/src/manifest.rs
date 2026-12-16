@@ -25,6 +25,7 @@ use serde_json::Value;
 use serde_json::json;
 
 mod partition;
+pub mod raw;
 mod stats;
 use apache_avro::Schema;
 use apache_avro::schema::NamesRef;
@@ -91,6 +92,24 @@ impl Avro {
             f.0.extend(marker)
         }
         f.0
+    }
+
+    fn file_deflate(
+        mut self,
+        schema: Value,
+        metadata: &[(&str, String)],
+        count: u64,
+        marker: [u8; 16],
+    ) -> Result<Vec<u8>> {
+        let mut all_meta = Vec::with_capacity(metadata.len() + 1);
+        all_meta.push(("avro.codec", "deflate".to_owned()));
+        all_meta.extend_from_slice(metadata);
+        if count > 0 {
+            let mut compressed = std::mem::take(&mut self.0);
+            apache_avro::Codec::Deflate(Default::default()).compress(&mut compressed)?;
+            self.0 = compressed;
+        }
+        Ok(self.file(schema, &all_meta, count, marker))
     }
 }
 fn field(id: u32, name: &str, ty: &str) -> Value {
@@ -191,20 +210,39 @@ fn sized<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
     take(input, len)
 }
 
+const MAX_HEADER_META_ENTRIES: usize = 4096;
+const MAX_TOTAL_HEADER_META_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RECORDS_PER_BLOCK: usize = 16 * 1024 * 1024;
+
 impl<'a> Container<'a> {
     fn open(mut input: &'a [u8]) -> Result<Self> {
         ensure!(take(&mut input, 4)? == b"Obj\x01", "bad Avro header");
         let mut metadata = BTreeMap::new();
+        let mut total_meta_bytes = 0usize;
         loop {
             let n = long(&mut input)?;
             if n == 0 {
                 break;
             }
+            let count = usize::try_from(n.unsigned_abs()).context("Avro header count overflow")?;
+            ensure!(
+                metadata.len().saturating_add(count) <= MAX_HEADER_META_ENTRIES,
+                "Avro header metadata entry count exceeds limit"
+            );
             let mut block = if n < 0 { sized(&mut input)? } else { input };
-            for _ in 0..n.unsigned_abs() {
-                let key = std::str::from_utf8(sized(&mut block)?)?;
+            for _ in 0..count {
+                let key_bytes = sized(&mut block)?;
+                let val_bytes = sized(&mut block)?;
+                total_meta_bytes = total_meta_bytes
+                    .saturating_add(key_bytes.len())
+                    .saturating_add(val_bytes.len());
                 ensure!(
-                    metadata.insert(key, sized(&mut block)?).is_none(),
+                    total_meta_bytes <= MAX_TOTAL_HEADER_META_BYTES,
+                    "Avro header metadata size exceeds limit"
+                );
+                let key = std::str::from_utf8(key_bytes)?;
+                ensure!(
+                    metadata.insert(key, val_bytes).is_none(),
                     "duplicate Avro metadata key"
                 );
             }
@@ -229,14 +267,8 @@ impl<'a> Container<'a> {
         )?)
     }
 
-    fn records(&self, expected: Value) -> Result<Vec<Datum>> {
-        let raw = self.header("avro.schema")?;
-        let schema = Schema::parse_str(raw)?;
-        let mut actual: Value = serde_json::from_str(raw)?;
-        let resolved = ResolvedSchema::new(&schema)?;
-        resolve_fixed_refs(&schema, &mut actual, resolved.get_names())?;
-        validate_record(&actual, &expected, &mut BTreeSet::new())?;
-        let decoder = apache_avro::reader::datum::GenericDatumReader::builder(&schema).build()?;
+    fn decode_blocks(&self, schema: &Schema) -> Result<Vec<Datum>> {
+        let decoder = apache_avro::reader::datum::GenericDatumReader::builder(schema).build()?;
         let codec = match self.metadata.get("avro.codec") {
             None => apache_avro::Codec::Null,
             Some(_) => self
@@ -249,7 +281,10 @@ impl<'a> Container<'a> {
         while !input.is_empty() {
             let count = usize::try_from(long(&mut input)?)?;
             let payload = sized(&mut input)?;
-            ensure!(count > 0 && payload.len() <= 16 << 20, "invalid Avro block");
+            ensure!(
+                count > 0 && count <= MAX_RECORDS_PER_BLOCK && payload.len() <= 16 << 20,
+                "invalid Avro block"
+            );
             ensure!(take(&mut input, 16)? == self.marker, "bad Avro sync marker");
             let mut data = payload.to_vec();
             codec.decompress(&mut data)?;
@@ -260,6 +295,26 @@ impl<'a> Container<'a> {
             ensure!(remaining.is_empty(), "unconsumed Avro block data");
         }
         Ok(records)
+    }
+
+    fn records(&self, expected: Value) -> Result<Vec<Datum>> {
+        let raw = self.header("avro.schema")?;
+        let schema = Schema::parse_str(raw)?;
+        let mut actual: Value = serde_json::from_str(raw)?;
+        let resolved = ResolvedSchema::new(&schema)?;
+        resolve_fixed_refs(&schema, &mut actual, resolved.get_names())?;
+        validate_record(&actual, &expected, &mut BTreeSet::new())?;
+        self.decode_blocks(&schema)
+    }
+
+    fn records_raw(&self) -> Result<(Value, Vec<Datum>)> {
+        let raw = self.header("avro.schema")?;
+        let schema = Schema::parse_str(raw)?;
+        let mut actual: Value = serde_json::from_str(raw)?;
+        let resolved = ResolvedSchema::new(&schema)?;
+        resolve_fixed_refs(&schema, &mut actual, resolved.get_names())?;
+        let records = self.decode_blocks(&schema)?;
+        Ok((actual, records))
     }
 }
 
@@ -479,6 +534,9 @@ pub struct Entry {
     pub equality_ids: Vec<i32>,
     /// Optional column-level metrics and min/max bounds for pruning.
     pub stats: ColumnStats,
+    /// Optional non-default data file format (e.g. `"GOOSE"`, `"ORC"`, `"AVRO"`).
+    /// `None` denotes the default `"PARQUET"` (or `"PUFFIN"` when `offset.is_some()`).
+    pub file_format: Option<String>,
 }
 
 impl Entry {
@@ -999,7 +1057,8 @@ pub fn decode_manifest_one(
                 .is_none_or(|r| content == 1 && !r.is_empty()),
             "unexpected delete reference"
         );
-        match string(d, "file_format")?.to_ascii_uppercase().as_str() {
+        let raw_format = string(d, "file_format")?.to_ascii_uppercase();
+        let entry_file_format = match raw_format.as_str() {
             "PARQUET" => {
                 ensure!(
                     offset.is_none() && length.is_none(),
@@ -1024,21 +1083,34 @@ pub fn decode_manifest_one(
                         "invalid Parquet descriptor for legacy position delete"
                     );
                 }
+                None
             }
-            "PUFFIN" => ensure!(
-                table.format() == 3
-                    && content == 1
-                    && offset.is_some_and(|n| n >= 4)
-                    && length.is_some_and(|n| n >= 20)
-                    && offset
-                        .unwrap()
-                        .checked_add(length.unwrap())
-                        .is_some_and(|end| end <= d["file_size_in_bytes"].as_u64().unwrap_or(0))
-                    && reference.as_ref().is_some_and(|p| !p.is_empty()),
-                "invalid DV descriptor"
-            ),
+            "GOOSE" | "ORC" | "AVRO" => {
+                ensure!(
+                    content == 0 && offset.is_none() && length.is_none(),
+                    "invalid {raw_format} data file descriptor"
+                );
+                Some(raw_format)
+            }
+            "PUFFIN" => {
+                ensure!(
+                    table.format() == 3
+                        && content == 1
+                        && offset.is_some_and(|n| n >= 4)
+                        && length.is_some_and(|n| n >= 20)
+                        && offset
+                            .unwrap()
+                            .checked_add(length.unwrap())
+                            .is_some_and(|end| {
+                                end <= d["file_size_in_bytes"].as_u64().unwrap_or(0)
+                            })
+                        && reference.as_ref().is_some_and(|p| !p.is_empty()),
+                    "invalid DV descriptor"
+                );
+                None
+            }
             _ => anyhow::bail!("unsupported file format"),
-        }
+        };
         if let (Some(_), Some(target)) = (offset, &reference) {
             ensure!(
                 dv_targets.insert(object_key(target)?),
@@ -1118,6 +1190,7 @@ pub fn decode_manifest_one(
                 vec![]
             },
             stats: entry_stats,
+            file_format: entry_file_format,
         });
     }
     ensure!(min_seq == live_min, "incorrect minimum manifest sequence");
@@ -1328,11 +1401,16 @@ pub fn encode_manifest(
         body.optional(Some(entry.file_sequence));
         body.long(entry.content);
         body.string(&entry.path);
-        body.string(if entry.offset.is_some() {
-            "PUFFIN"
-        } else {
-            "PARQUET"
-        });
+        body.string(
+            entry
+                .file_format
+                .as_deref()
+                .unwrap_or(if entry.offset.is_some() {
+                    "PUFFIN"
+                } else {
+                    "PARQUET"
+                }),
+        );
         partition::write(&mut body, &partition, &entry.partition)?;
         body.long(entry.count);
         body.long(entry.size);

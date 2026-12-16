@@ -229,3 +229,84 @@ impl Field {
         })
     }
 }
+
+/// Encodes an unscaled two's-complement decimal integer in minimal big-endian bytes
+/// (Apache Iceberg Appendix D single-value & Avro decimal representation).
+pub fn decimal_to_be_bytes(value: i128) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let mut start = 0;
+    while start + 1 < bytes.len()
+        && ((bytes[start] == 0x00 && (bytes[start + 1] & 0x80) == 0)
+            || (bytes[start] == 0xff && (bytes[start + 1] & 0x80) != 0))
+    {
+        start += 1;
+    }
+    bytes[start..].to_vec()
+}
+
+/// Decodes a signed big-endian two's-complement decimal integer (1..=16 bytes).
+pub fn decimal_from_be_bytes(bytes: &[u8]) -> Option<i128> {
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
+    }
+    let fill = if (bytes[0] & 0x80) != 0 { 0xff } else { 0x00 };
+    let mut buf = [fill; 16];
+    buf[16 - bytes.len()..].copy_from_slice(bytes);
+    Some(i128::from_be_bytes(buf))
+}
+
+/// Encodes a [`Literal`] using Apache Iceberg Appendix D single-value binary serialization
+/// (for manifest `lower_bounds` / `upper_bounds` and partition summaries).
+pub fn encode_bound(value: &Literal) -> Option<Vec<u8>> {
+    Some(match value {
+        Literal::Null => return None,
+        Literal::Boolean(b) => vec![u8::from(*b)],
+        Literal::Int(v) | Literal::Date(v) => v.to_le_bytes().to_vec(),
+        Literal::Long(v) | Literal::Time(v) | Literal::Timestamp(v) => v.to_le_bytes().to_vec(),
+        Literal::Float(v) => v.to_le_bytes().to_vec(),
+        Literal::Double(v) => v.to_le_bytes().to_vec(),
+        Literal::String(s) => s.as_bytes().to_vec(),
+        Literal::Binary(b) | Literal::Fixed(b) => b.clone(),
+        Literal::Uuid(u) => u.to_vec(),
+        Literal::Decimal(v) => decimal_to_be_bytes(*v),
+    })
+}
+
+/// Decodes Apache Iceberg Appendix D single-value binary bytes into a [`Literal`] with strict
+/// byte-length and decimal-precision validation.
+pub fn decode_bound(bytes: &[u8], ty: &str) -> Option<Literal> {
+    match ty {
+        "boolean" if bytes.len() == 1 => Some(Literal::Boolean(bytes[0] != 0)),
+        "int" if bytes.len() == 4 => Some(Literal::Int(i32::from_le_bytes(bytes.try_into().ok()?))),
+        "date" if bytes.len() == 4 => {
+            Some(Literal::Date(i32::from_le_bytes(bytes.try_into().ok()?)))
+        }
+        "long" if bytes.len() == 8 => {
+            Some(Literal::Long(i64::from_le_bytes(bytes.try_into().ok()?)))
+        }
+        "time" if bytes.len() == 8 => {
+            Some(Literal::Time(i64::from_le_bytes(bytes.try_into().ok()?)))
+        }
+        "timestamp" | "timestamptz" if bytes.len() == 8 => Some(Literal::Timestamp(
+            i64::from_le_bytes(bytes.try_into().ok()?),
+        )),
+        "float" if bytes.len() == 4 => {
+            Some(Literal::Float(f32::from_le_bytes(bytes.try_into().ok()?)))
+        }
+        "double" if bytes.len() == 8 => {
+            Some(Literal::Double(f64::from_le_bytes(bytes.try_into().ok()?)))
+        }
+        "string" => Some(Literal::String(std::str::from_utf8(bytes).ok()?.to_owned())),
+        "binary" => Some(Literal::Binary(bytes.to_vec())),
+        "uuid" if bytes.len() == 16 => Some(Literal::Uuid(bytes.try_into().ok()?)),
+        _ if fixed_width(ty).is_some_and(|w| bytes.len() == w) => {
+            Some(Literal::Fixed(bytes.to_vec()))
+        }
+        _ => {
+            let (precision, _scale) = decimal_type(ty)?;
+            let value = decimal_from_be_bytes(bytes)?;
+            let max = 10u128.checked_pow(precision.into())?;
+            (value.unsigned_abs() < max).then_some(Literal::Decimal(value))
+        }
+    }
+}
