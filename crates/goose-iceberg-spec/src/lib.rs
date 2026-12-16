@@ -31,6 +31,7 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 pub mod deletes;
+pub mod diff;
 pub mod location;
 pub mod manifest;
 mod metadata;
