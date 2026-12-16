@@ -21,9 +21,12 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
+use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::Catalog;
+use goose_iceberg_catalog::ConditionalWrite;
 use goose_iceberg_catalog::LocalCatalog;
 use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::VersionedObject;
 use goose_iceberg_spec::location::file_uri;
 use goose_iceberg_spec::location::object_key;
 use opendal::ErrorKind;
@@ -378,6 +381,139 @@ impl StorageOps for OpendalObjectIO {
             ensure!(self.get(path)? == bytes, "immutable object already exists");
         }
         Ok(created)
+    }
+}
+
+impl CasObjectStore for OpendalObjectIO {
+    fn get_with_etag(&self, path: &str) -> Result<Option<VersionedObject>> {
+        let key = self.key(path)?;
+        ensure!(
+            self.local.is_none(),
+            "conditional ETag reads require an object store backend"
+        );
+        wait(async {
+            let reader = self
+                .op
+                .service()
+                .read(self.op.context(), &key, Default::default())?;
+            match reader.open(Default::default()).await {
+                Ok((rp, mut stream)) => {
+                    let etag = rp
+                        .metadata()
+                        .and_then(|m| m.etag())
+                        .context("object store response missing ETag")?
+                        .to_owned();
+                    ensure!(
+                        !etag.is_empty(),
+                        "object store response returned empty ETag"
+                    );
+                    let bytes = stream.read_all().await?.to_vec();
+                    Ok(Some(VersionedObject { etag, bytes }))
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> Result<ConditionalWrite> {
+        let key = self.key(path)?;
+        ensure!(
+            self.local.is_none(),
+            "conditional ETag writes require an object store backend"
+        );
+        let cap = self.op.info().capability();
+        ensure!(
+            cap.write_with_if_not_exists,
+            "conditional If-None-Match writes unavailable"
+        );
+        let opts = options::WriteOptions {
+            if_not_exists: true,
+            ..Default::default()
+        };
+        let (args, _) = OpWrite::from_options(&cap, opts)?;
+        wait(async {
+            let body = opendal::Buffer::from(bytes.to_vec());
+            let mut writer = self.op.service().write(self.op.context(), &key, args)?;
+            writer.write(body).await?;
+            match writer.close().await {
+                Ok(meta) => {
+                    let etag = meta
+                        .etag()
+                        .context("conditional write response missing ETag")?
+                        .to_owned();
+                    ensure!(!etag.is_empty(), "conditional write returned empty ETag");
+                    Ok(ConditionalWrite::Written { etag })
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConditionNotMatch
+                            | ErrorKind::AlreadyExists
+                            | ErrorKind::Conflict
+                    ) =>
+                {
+                    Ok(ConditionalWrite::PreconditionFailed)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    fn put_if_match(
+        &self,
+        path: &str,
+        expected_etag: &str,
+        bytes: &[u8],
+    ) -> Result<ConditionalWrite> {
+        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+        let key = self.key(path)?;
+        ensure!(
+            self.local.is_none(),
+            "conditional ETag writes require an object store backend"
+        );
+        let cap = self.op.info().capability();
+        ensure!(
+            cap.write_with_if_match,
+            "conditional If-Match writes unavailable"
+        );
+        let opts = options::WriteOptions {
+            if_match: Some(expected_etag.to_owned()),
+            ..Default::default()
+        };
+        let (args, _) = OpWrite::from_options(&cap, opts)?;
+        wait(async {
+            let body = opendal::Buffer::from(bytes.to_vec());
+            let mut writer = self.op.service().write(self.op.context(), &key, args)?;
+            writer.write(body).await?;
+            match writer.close().await {
+                Ok(meta) => {
+                    let etag = meta
+                        .etag()
+                        .context("conditional write response missing ETag")?
+                        .to_owned();
+                    ensure!(!etag.is_empty(), "conditional write returned empty ETag");
+                    Ok(ConditionalWrite::Written { etag })
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConditionNotMatch | ErrorKind::Conflict | ErrorKind::NotFound
+                    ) =>
+                {
+                    Ok(ConditionalWrite::PreconditionFailed)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    fn delete(&self, path: &str) -> Result<()> {
+        StorageOps::delete(self, path)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        StorageOps::list_prefix(self, prefix)
     }
 }
 

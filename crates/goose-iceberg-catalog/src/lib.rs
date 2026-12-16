@@ -63,6 +63,13 @@ pub mod rest;
 pub mod retention;
 #[cfg(feature = "rest")]
 pub use rest::RestCatalog;
+pub mod s3_cas;
+pub use s3_cas::CasObjectStore;
+pub use s3_cas::ConditionalWrite;
+pub use s3_cas::S3CasCatalog;
+pub use s3_cas::S3CasError;
+pub use s3_cas::S3CasTableHandle;
+pub use s3_cas::VersionedObject;
 #[cfg(feature = "s3-tables")]
 pub mod s3_tables;
 #[cfg(feature = "s3-tables")]
@@ -258,7 +265,7 @@ impl PositionHistory {
 }
 
 fn validate_snapshots(
-    catalog: &dyn Catalog,
+    io: &dyn ObjectIO,
     prior: Option<&TableMetadata>,
     next: &TableMetadata,
 ) -> Result<()> {
@@ -295,37 +302,20 @@ fn validate_snapshots(
                 "invalid parent sequence"
             );
         }
-        let (list, decoded) = load_snapshot(catalog, table, s)?;
+        let (list, decoded) = load_snapshot(io, table, s)?;
         history.observe_decoded(prior, s, &list, &decoded)?;
         positions.observe(s, &list, &decoded.entries, published, next.format())?;
     }
     history.validate_writers(prior, next)
 }
 
-/// Validate retained allocations on all branches before CAS. The version read here
-/// is advisory. The adapter must repeat the version check under its write lock.
-pub fn commit(
-    catalog: &dyn Catalog,
-    requirement: CommitRequirement<'_>,
+pub(crate) fn validate_transition(
+    io: &dyn ObjectIO,
+    prior: Option<&TableMetadata>,
     next: &TableMetadata,
-) -> Result<CommitOutcome> {
-    let expected = match requirement {
-        CommitRequirement::Create => None,
-        CommitRequirement::Version(v) => Some(v),
-    };
-    let loaded = catalog.load()?;
-    if loaded.as_ref().map(|(v, _)| v.as_str()) != expected {
-        return Ok(CommitOutcome::Conflict);
-    }
-    ensure!(
-        catalog.same_location(next.json()["location"].as_str().unwrap())?,
-        "wrong table location"
-    );
-    let prior = loaded
-        .map(|(_, bytes)| TableMetadata::parse(&bytes))
-        .transpose()?;
-    next.validate_schema_transition(prior.as_ref())?;
-    if let Some(prior) = &prior {
+) -> Result<()> {
+    next.validate_schema_transition(prior)?;
+    if let Some(prior) = prior {
         ensure!(
             prior.json()["table-uuid"] == next.json()["table-uuid"]
                 && prior.format() <= next.format()
@@ -359,7 +349,32 @@ pub fn commit(
             }
         }
     }
-    validate_snapshots(catalog, prior.as_ref(), next)?;
+    validate_snapshots(io, prior, next)
+}
+
+/// Validate retained allocations on all branches before CAS. The version read here
+/// is advisory. The adapter must repeat the version check under its write lock.
+pub fn commit(
+    catalog: &dyn Catalog,
+    requirement: CommitRequirement<'_>,
+    next: &TableMetadata,
+) -> Result<CommitOutcome> {
+    let expected = match requirement {
+        CommitRequirement::Create => None,
+        CommitRequirement::Version(v) => Some(v),
+    };
+    let loaded = catalog.load()?;
+    if loaded.as_ref().map(|(v, _)| v.as_str()) != expected {
+        return Ok(CommitOutcome::Conflict);
+    }
+    ensure!(
+        catalog.same_location(next.json()["location"].as_str().unwrap())?,
+        "wrong table location"
+    );
+    let prior = loaded
+        .map(|(_, bytes)| TableMetadata::parse(&bytes))
+        .transpose()?;
+    validate_transition(catalog, prior.as_ref(), next)?;
     match catalog.compare_and_swap(expected, &next.to_bytes()?) {
         Ok(version) => Ok(CommitOutcome::Published(version)),
         Err(e) if e.is::<Conflict>() => Ok(CommitOutcome::Conflict),
