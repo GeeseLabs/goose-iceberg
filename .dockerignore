@@ -1,0 +1,5 @@
+.git
+target
+*.log
+__pycache__
+.venv

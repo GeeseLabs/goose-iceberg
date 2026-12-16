@@ -21,3 +21,6 @@ version = "0.1.20"
 
 [lib]
 proc-macro = true
+
+[lints]
+workspace = true
