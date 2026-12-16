@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM rust:1.94-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 
 WORKDIR /workspace
 COPY . .

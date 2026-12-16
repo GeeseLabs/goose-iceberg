@@ -17,8 +17,11 @@ members = ["crates/goose-iceberg-*", "support/const-random"]
 resolver = "3"
 
 [workspace.package]
+description = "Shared Apache Iceberg v2/v3 Rust crates"
 edition = "2024"
+homepage = "https://github.com/GeeseLabs/goose-iceberg"
 license = "Apache-2.0"
+readme = "README.md"
 repository = "https://github.com/GeeseLabs/goose-iceberg"
 rust-version = "1.98"
 version = "0.1.0"
