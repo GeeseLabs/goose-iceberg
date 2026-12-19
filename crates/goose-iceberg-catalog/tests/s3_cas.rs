@@ -23,22 +23,36 @@ use std::sync::atomic::Ordering;
 use anyhow::Result;
 use anyhow::bail;
 use goose_iceberg_catalog::CasObjectStore;
+use goose_iceberg_catalog::Catalog;
+use goose_iceberg_catalog::CatalogError;
+use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::CommitOutcome;
 use goose_iceberg_catalog::CommitRequirement;
 use goose_iceberg_catalog::ConditionalWrite;
+use goose_iceberg_catalog::CreateViewRequest;
 use goose_iceberg_catalog::DurabilityUncertain;
+use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
+use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
+use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::ReplaceViewRequest;
 use goose_iceberg_catalog::S3CasCatalog;
 use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::VersionedObject;
+use goose_iceberg_catalog::ViewCatalog;
+use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::commit;
+use goose_iceberg_catalog::commit_with_options;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 use goose_iceberg_catalog::update;
+use goose_iceberg_catalog::update_with_options;
 use goose_iceberg_spec::Entry;
 use goose_iceberg_spec::Field;
+use goose_iceberg_spec::Schema;
 use goose_iceberg_spec::Snapshot;
 use goose_iceberg_spec::TableMetadata;
+use goose_iceberg_spec::ViewRepresentation;
 use goose_iceberg_spec::manifest;
 
 const WAREHOUSE: &str = "s3://lake/warehouse";
@@ -52,6 +66,7 @@ struct StoreState {
     fail_next_put_if_match_after_write: bool,
     fail_next_put_if_not_exists_after_write: Option<String>,
     after_put_if_not_exists: Option<(String, PutHook)>,
+    before_delete_if_match: Option<(String, PutHook)>,
 }
 
 #[derive(Default)]
@@ -96,6 +111,10 @@ impl InMemoryCasStore {
 
     fn on_after_put_if_not_exists(&self, path_suffix: impl Into<String>, hook: PutHook) {
         self.state.lock().unwrap().after_put_if_not_exists = Some((path_suffix.into(), hook));
+    }
+
+    fn on_before_delete_if_match(&self, path_suffix: impl Into<String>, hook: PutHook) {
+        self.state.lock().unwrap().before_delete_if_match = Some((path_suffix.into(), hook));
     }
 }
 
@@ -211,6 +230,36 @@ impl CasObjectStore for InMemoryCasStore {
         self.validate_object_path(path)?;
         self.state.lock().unwrap().objects.remove(path);
         Ok(())
+    }
+
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite> {
+        self.validate_object_path(path)?;
+        let hook = {
+            let mut guard = self.state.lock().unwrap();
+            if let Some((suffix, _)) = guard.before_delete_if_match.as_ref()
+                && path.ends_with(suffix)
+            {
+                guard.before_delete_if_match.take().map(|(_, h)| h)
+            } else {
+                None
+            }
+        };
+        if let Some(h) = hook {
+            h(self, path);
+        }
+        let mut guard = self.state.lock().unwrap();
+        match guard.objects.get(path) {
+            Some((current_etag, _)) if current_etag == expected_etag => {
+                guard.objects.remove(path);
+                Ok(ConditionalWrite::Written {
+                    etag: expected_etag.to_owned(),
+                })
+            }
+            _ => {
+                self.if_match_conflicts.fetch_add(1, Ordering::Relaxed);
+                Ok(ConditionalWrite::PreconditionFailed)
+            }
+        }
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
@@ -828,5 +877,1072 @@ fn durability_uncertain_preserves_staged_metadata() -> Result<()> {
 
     // Sanity: store keys remain well-formed under warehouse.
     assert!(store.keys().iter().all(|k| k.starts_with(WAREHOUSE)));
+    Ok(())
+}
+
+fn sample_view_schema(schema_id: i32) -> Schema {
+    Schema::new(
+        schema_id,
+        vec![
+            Field::new(1, "id", "long", true),
+            Field::new(2, "total", "double", false),
+        ],
+    )
+}
+
+#[test]
+fn s3_cas_view_crud_cas_conflicts_and_table_view_collisions() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("analytics")?;
+    let nested = Namespace::new(["analytics", "prod"])?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+    catalog.create_namespace(&nested, BTreeMap::new())?;
+
+    let view_id = TableIdent::new(nested.clone(), "daily.orders")?;
+    let create_req = CreateViewRequest::new(
+        sample_view_schema(0),
+        vec![ViewRepresentation::goose_sql(
+            "SELECT id, amount AS total FROM orders",
+        )],
+        vec!["analytics".into(), "prod".into()],
+        1_700_000_000_000,
+    )
+    .with_default_catalog("lake")
+    .with_properties(BTreeMap::from([("owner".into(), "bi".into())]));
+
+    let created = catalog.create_view(&view_id, create_req.clone())?;
+    assert_eq!(created.metadata.current_version_id, 1);
+    assert_eq!(
+        created.metadata_location.as_deref(),
+        Some("s3://lake/warehouse/_catalog/views/analytics/prod/daily%2Eorders.json")
+    );
+    assert!(catalog.view_exists(&view_id)?);
+
+    // If-None-Match duplicate create fails with AlreadyExists.
+    let dup_err = catalog.create_view(&view_id, create_req).unwrap_err();
+    assert_eq!(
+        dup_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(view_id.to_string()))
+    );
+
+    // Direction 1 collision: cannot create a table with the same identifier as an existing view.
+    let table_loc = catalog.default_table_location(&view_id)?;
+    let table_meta = empty_metadata(&table_loc, "cccccccc-cccc-4ccc-8ccc-cccccccccccc")?;
+    let tbl_collision = catalog.create_table(&view_id, &table_meta).unwrap_err();
+    assert_eq!(
+        tbl_collision.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(view_id.to_string()))
+    );
+    assert_eq!(store.count_metadata_files(&table_loc), 0);
+    assert!(!catalog.table_exists(&view_id)?);
+
+    // Direction 2 collision: cannot create a view with the same identifier as an existing table.
+    let tbl_id = TableIdent::new(nested.clone(), "raw_events")?;
+    let raw_loc = catalog.default_table_location(&tbl_id)?;
+    let raw_meta = empty_metadata(&raw_loc, "dddddddd-dddd-4ddd-8ddd-dddddddddddd")?;
+    catalog.create_table(&tbl_id, &raw_meta)?;
+    let view_collision = catalog
+        .create_view(
+            &tbl_id,
+            CreateViewRequest::new(
+                sample_view_schema(0),
+                vec![ViewRepresentation::goose_sql(
+                    "SELECT 1 AS id, 2.0 AS total",
+                )],
+                vec!["analytics".into(), "prod".into()],
+                1_700_000_000_010,
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(
+        view_collision.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(tbl_id.to_string()))
+    );
+    assert!(!catalog.view_exists(&tbl_id)?);
+
+    // Rename table onto existing view is also rejected with AlreadyExists.
+    let rename_collision = catalog.rename_table(&tbl_id, &view_id).unwrap_err();
+    assert_eq!(
+        rename_collision.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(view_id.to_string()))
+    );
+
+    // Load & replace view with If-Match ETag CAS.
+    let loaded = catalog.load_view(&view_id)?;
+    assert_eq!(loaded.metadata, created.metadata);
+    let v1_etag = loaded.etag.clone().unwrap();
+
+    let v2 = catalog.replace_view(
+        &view_id,
+        ReplaceViewRequest::new(
+            Schema::new(
+                0,
+                vec![
+                    Field::new(1, "id", "long", true),
+                    Field::new(2, "total", "double", false),
+                    Field::new(3, "currency", "string", false),
+                ],
+            ),
+            vec![ViewRepresentation::goose_sql(
+                "SELECT id, amount AS total, currency FROM orders",
+            )],
+            vec!["analytics".into(), "prod".into()],
+            1_700_000_001_000,
+        )
+        .with_expected_etag(&v1_etag),
+    )?;
+    assert_eq!(v2.metadata.current_version_id, 2);
+    assert_eq!(v2.metadata.versions.len(), 2);
+    assert_eq!(v2.metadata.current_schema_id()?, 1);
+    assert_ne!(v2.etag, created.etag);
+
+    // Stale ETag replace fails with CommitConflict and leaves v2 untouched.
+    let conflict = catalog
+        .replace_view(
+            &view_id,
+            ReplaceViewRequest::new(
+                sample_view_schema(0),
+                vec![ViewRepresentation::goose_sql(
+                    "SELECT 0 AS id, 0.0 AS total",
+                )],
+                vec!["analytics".into(), "prod".into()],
+                1_700_000_002_000,
+            )
+            .with_expected_etag(&v1_etag),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        conflict.downcast_ref::<CatalogError>(),
+        Some(CatalogError::CommitConflict { resource, .. }) if resource == &view_id.to_string()
+    ));
+    assert_eq!(catalog.load_view(&view_id)?.metadata.current_version_id, 2);
+
+    // Stale ETag conditional drop also fails with CommitConflict.
+    let drop_conflict = catalog.drop_view_if_match(&view_id, &v1_etag).unwrap_err();
+    assert!(matches!(
+        drop_conflict.downcast_ref::<CatalogError>(),
+        Some(CatalogError::CommitConflict { .. })
+    ));
+
+    // List views via ViewCatalog trait object.
+    let view_cat: &dyn ViewCatalog = &catalog;
+    assert_eq!(view_cat.list_views(&nested)?, vec![view_id.clone()]);
+
+    // Namespace containing a view cannot be dropped even after dropping its table.
+    catalog.drop_table(&tbl_id, true)?;
+    let ns_err = catalog.drop_namespace(&nested).unwrap_err();
+    assert_eq!(
+        ns_err.downcast_ref::<S3CasError>(),
+        Some(&S3CasError::NamespaceNotEmpty(nested.clone()))
+    );
+
+    // Drop view succeeds, second drop and load return NotFound, and namespace can now be dropped.
+    view_cat.drop_view(&view_id)?;
+    assert!(!catalog.view_exists(&view_id)?);
+    assert_eq!(
+        view_cat
+            .load_view(&view_id)
+            .unwrap_err()
+            .downcast_ref::<CatalogError>(),
+        Some(&CatalogError::NotFound(view_id.to_string()))
+    );
+    assert_eq!(
+        view_cat
+            .drop_view(&view_id)
+            .unwrap_err()
+            .downcast_ref::<CatalogError>(),
+        Some(&CatalogError::NotFound(view_id.to_string()))
+    );
+    catalog.drop_namespace(&nested)?;
+    Ok(())
+}
+
+#[test]
+fn s3_cas_managed_by_ownership_fence_blocks_adhoc_and_wrong_manager() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("managed")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+
+    let ident = TableIdent::new(ns, "accounts")?;
+    let loc = catalog.default_table_location(&ident)?;
+    let mut raw = empty_metadata(&loc, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")?
+        .json()
+        .clone();
+    raw["properties"][MANAGED_BY_PROPERTY] = serde_json::json!(MANAGED_BY_POSTBERG);
+    let managed = TableMetadata::validate(raw)?;
+    let created = catalog.create_table(&ident, &managed)?;
+    assert_eq!(store.count_metadata_files(&loc), 1);
+
+    // Prepare a replace/compaction commit proposal.
+    let v2 = append_snapshot(store.as_ref(), &created.metadata, 901, 0, &[])?;
+    let mut replace_raw = v2.json().clone();
+    replace_raw["snapshots"][0]["summary"]["operation"] = serde_json::json!("replace");
+    let replace_v2 = TableMetadata::validate(replace_raw)?;
+
+    // Adhoc (default commit_table) is blocked before staging any metadata file.
+    let adhoc_err = catalog
+        .commit_table(&ident, &created.etag, &replace_v2)
+        .unwrap_err();
+    assert_eq!(
+        adhoc_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+    assert_eq!(store.count_metadata_files(&loc), 1);
+
+    // Wrong manager (gooseflow) is blocked.
+    let wrong_mgr_err = catalog
+        .commit_table_with_options(
+            &ident,
+            &created.etag,
+            &replace_v2,
+            &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_GOOSEFLOW)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        wrong_mgr_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: MANAGED_BY_GOOSEFLOW.to_owned(),
+        })
+    );
+    assert_eq!(store.count_metadata_files(&loc), 1);
+
+    // Owning manager (postberg) succeeds.
+    let committed = catalog.commit_table_with_options(
+        &ident,
+        &created.etag,
+        &replace_v2,
+        &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG)),
+    )?;
+    assert_eq!(committed.pointer.metadata_version, 2);
+
+    // Explicit Override escape hatch also succeeds.
+    let v3 = append_snapshot(store.as_ref(), &committed.metadata, 902, 0, &[])?;
+    let overridden = catalog.commit_table_with_options(
+        &ident,
+        &committed.etag,
+        &v3,
+        &CommitOptions::new().with_write_origin(WriteOrigin::Override),
+    )?;
+    assert_eq!(overridden.pointer.metadata_version, 3);
+
+    // Convenience commit_table_with_origin path succeeds for owner and rejects Adhoc / wrong
+    // manager.
+    let v4 = append_snapshot(store.as_ref(), &overridden.metadata, 903, 0, &[])?;
+    let adhoc_convenience_err = catalog
+        .commit_table_with_origin(&ident, &overridden.etag, &v4, &WriteOrigin::Adhoc)
+        .unwrap_err();
+    assert_eq!(
+        adhoc_convenience_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+    let takeover_raw = {
+        let mut j = v4.json().clone();
+        j["properties"][MANAGED_BY_PROPERTY] = serde_json::json!(MANAGED_BY_GOOSEFLOW);
+        TableMetadata::validate(j)?
+    };
+    let takeover_err = catalog
+        .commit_table_with_origin(
+            &ident,
+            &overridden.etag,
+            &takeover_raw,
+            &WriteOrigin::managed(MANAGED_BY_GOOSEFLOW),
+        )
+        .unwrap_err();
+    assert_eq!(
+        takeover_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: MANAGED_BY_GOOSEFLOW.to_owned(),
+        })
+    );
+    let committed_v4 = catalog.commit_table_with_origin(
+        &ident,
+        &overridden.etag,
+        &v4,
+        &WriteOrigin::managed(MANAGED_BY_POSTBERG),
+    )?;
+    assert_eq!(committed_v4.pointer.metadata_version, 4);
+    Ok(())
+}
+
+#[test]
+fn s3_cas_table_handle_enforces_write_origin_on_create_and_update() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("handle_fence")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+
+    // 1. Default Adhoc handle cannot create a table already stamped goose.managed_by=postberg.
+    let managed_ident = TableIdent::new(ns.clone(), "orders")?;
+    let managed_loc = catalog.default_table_location(&managed_ident)?;
+    let mut raw = empty_metadata(&managed_loc, "11111111-2222-4333-8444-555555555555")?
+        .json()
+        .clone();
+    raw["properties"][MANAGED_BY_PROPERTY] = serde_json::json!(MANAGED_BY_POSTBERG);
+    raw["properties"]["custom.note"] = serde_json::json!("initial");
+    let managed_v1 = TableMetadata::validate(raw)?;
+
+    let adhoc_handle = catalog.table_handle(managed_ident.clone(), &managed_loc)?;
+    assert_eq!(adhoc_handle.write_origin(), &WriteOrigin::Adhoc);
+    let create_err = adhoc_handle
+        .compare_and_swap(None, &managed_v1.to_bytes()?)
+        .unwrap_err();
+    assert_eq!(
+        create_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: managed_ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+    assert!(!catalog.table_exists(&managed_ident)?);
+    assert_eq!(store.count_metadata_files(&managed_loc), 0);
+
+    // Mismatched manager handle is also blocked on create.
+    let gooseflow_handle = catalog
+        .table_handle(managed_ident.clone(), &managed_loc)?
+        .with_write_origin(WriteOrigin::managed(MANAGED_BY_GOOSEFLOW));
+    assert_eq!(
+        gooseflow_handle.write_origin(),
+        &WriteOrigin::managed(MANAGED_BY_GOOSEFLOW)
+    );
+    let wrong_create_err = gooseflow_handle
+        .compare_and_swap(None, &managed_v1.to_bytes()?)
+        .unwrap_err();
+    assert_eq!(
+        wrong_create_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: managed_ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: MANAGED_BY_GOOSEFLOW.to_owned(),
+        })
+    );
+    assert_eq!(store.count_metadata_files(&managed_loc), 0);
+
+    // 2. Managed("postberg") handle creates the postberg-stamped table and later commits to it.
+    let postberg_handle = catalog
+        .table_handle(managed_ident.clone(), &managed_loc)?
+        .with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG));
+    assert_eq!(
+        postberg_handle.write_origin(),
+        &WriteOrigin::managed(MANAGED_BY_POSTBERG)
+    );
+    let etag_v1 = postberg_handle.compare_and_swap(None, &managed_v1.to_bytes()?)?;
+    assert_eq!(store.count_metadata_files(&managed_loc), 1);
+
+    let v2 = append_snapshot(store.as_ref(), &managed_v1, 1001, 0, &[])?;
+
+    // 3. Default Adhoc handle (via open_table_handle) is rejected when updating the managed table,
+    //    even if the proposal strips goose.managed_by (prior metadata fence).
+    let reopened_adhoc = catalog.open_table_handle(managed_ident.clone())?;
+    assert_eq!(reopened_adhoc.write_origin(), &WriteOrigin::Adhoc);
+    let adhoc_update_err = reopened_adhoc
+        .compare_and_swap(Some(&etag_v1), &v2.to_bytes()?)
+        .unwrap_err();
+    assert_eq!(
+        adhoc_update_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: managed_ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+
+    let mut stripped_json = v2.json().clone();
+    stripped_json["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove(MANAGED_BY_PROPERTY);
+    let stripped_v2 = TableMetadata::validate(stripped_json)?;
+    let strip_err = reopened_adhoc
+        .compare_and_swap(Some(&etag_v1), &stripped_v2.to_bytes()?)
+        .unwrap_err();
+    assert_eq!(
+        strip_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: managed_ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+
+    // Another manager cannot take over the table by rewriting goose.managed_by in next metadata.
+    let mut takeover_json = v2.json().clone();
+    takeover_json["properties"][MANAGED_BY_PROPERTY] = serde_json::json!(MANAGED_BY_GOOSEFLOW);
+    let takeover_v2 = TableMetadata::validate(takeover_json)?;
+    let takeover_err = gooseflow_handle
+        .compare_and_swap(Some(&etag_v1), &takeover_v2.to_bytes()?)
+        .unwrap_err();
+    assert_eq!(
+        takeover_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: managed_ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: MANAGED_BY_GOOSEFLOW.to_owned(),
+        })
+    );
+    assert_eq!(store.count_metadata_files(&managed_loc), 1);
+
+    // Owning manager can commit and evolve/clear other properties on the table.
+    let mut evolved_json = v2.json().clone();
+    evolved_json["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("custom.note");
+    evolved_json["properties"]["custom.stage"] = serde_json::json!("v2");
+    let evolved_v2 = TableMetadata::validate(evolved_json)?;
+    let etag_v2 = postberg_handle.compare_and_swap(Some(&etag_v1), &evolved_v2.to_bytes()?)?;
+    assert_ne!(etag_v2, etag_v1);
+    assert_eq!(store.count_metadata_files(&managed_loc), 2);
+    let loaded = catalog.load_table(&managed_ident)?;
+    assert_eq!(loaded.pointer.metadata_version, 2);
+    assert_eq!(loaded.metadata.json()["properties"]["custom.stage"], "v2");
+    assert!(
+        loaded.metadata.json()["properties"]
+            .get("custom.note")
+            .is_none()
+    );
+
+    // 4. Regression: default Adhoc handle creates and commits unmanaged tables normally.
+    let unmanaged_ident = TableIdent::new(ns, "scratch")?;
+    let unmanaged_loc = catalog.default_table_location(&unmanaged_ident)?;
+    let unmanaged_v1 = empty_metadata(&unmanaged_loc, "66666666-7777-4888-8999-aaaaaaaaaaaa")?;
+    let unmanaged_handle = catalog.table_handle(unmanaged_ident.clone(), &unmanaged_loc)?;
+    assert_eq!(unmanaged_handle.write_origin(), &WriteOrigin::Adhoc);
+    let u_etag1 = unmanaged_handle.compare_and_swap(None, &unmanaged_v1.to_bytes()?)?;
+    let unmanaged_v2 = append_snapshot(store.as_ref(), &unmanaged_v1, 2001, 0, &[])?;
+    let u_etag2 = unmanaged_handle.compare_and_swap(Some(&u_etag1), &unmanaged_v2.to_bytes()?)?;
+    assert_ne!(u_etag2, u_etag1);
+    assert_eq!(
+        catalog
+            .load_table(&unmanaged_ident)?
+            .pointer
+            .metadata_version,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn s3_cas_drop_table_enforces_managed_by_ownership_fence() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("drop_fence")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+
+    let make_managed = |name: &str, uuid: &str| -> Result<(TableIdent, String)> {
+        let ident = TableIdent::new(ns.clone(), name)?;
+        let loc = catalog.default_table_location(&ident)?;
+        let mut raw = empty_metadata(&loc, uuid)?.json().clone();
+        raw["properties"][MANAGED_BY_PROPERTY] = serde_json::json!(MANAGED_BY_POSTBERG);
+        let meta = TableMetadata::validate(raw)?;
+        catalog.create_table(&ident, &meta)?;
+        Ok((ident, loc))
+    };
+
+    let (t1, loc1) = make_managed("ledger_a", "12121212-3434-4565-8787-909090909090")?;
+
+    // Default Adhoc drop_table fails closed for both purge=false and purge=true.
+    for purge in [false, true] {
+        let err = catalog.drop_table(&t1, purge).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<CatalogError>(),
+            Some(&CatalogError::OwnershipConflict {
+                table: t1.to_string(),
+                managed_by: MANAGED_BY_POSTBERG.to_owned(),
+                writer: "adhoc".to_owned(),
+            })
+        );
+        assert!(catalog.table_exists(&t1)?);
+        assert_eq!(store.count_metadata_files(&loc1), 1);
+    }
+
+    // Mismatched manager (gooseflow) is rejected via drop_table_with_origin and
+    // drop_table_with_options.
+    let err_origin = catalog
+        .drop_table_with_origin(&t1, true, &WriteOrigin::managed(MANAGED_BY_GOOSEFLOW))
+        .unwrap_err();
+    assert_eq!(
+        err_origin.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: t1.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: MANAGED_BY_GOOSEFLOW.to_owned(),
+        })
+    );
+    let err_opts = catalog
+        .drop_table_with_options(
+            &t1,
+            false,
+            &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_GOOSEFLOW)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err_opts.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: t1.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: MANAGED_BY_GOOSEFLOW.to_owned(),
+        })
+    );
+    assert!(catalog.table_exists(&t1)?);
+    assert_eq!(store.count_metadata_files(&loc1), 1);
+
+    // Owning manager (postberg) succeeds via drop_table_with_origin.
+    catalog.drop_table_with_origin(&t1, true, &WriteOrigin::managed(MANAGED_BY_POSTBERG))?;
+    assert!(!catalog.table_exists(&t1)?);
+    assert_eq!(store.count_metadata_files(&loc1), 0);
+
+    // Explicit Override escape hatch succeeds via drop_table_with_options.
+    let (t2, loc2) = make_managed("ledger_b", "23232323-4545-4676-8898-010101010101")?;
+    catalog.drop_table_with_options(
+        &t2,
+        true,
+        &CommitOptions::new().with_write_origin(WriteOrigin::Override),
+    )?;
+    assert!(!catalog.table_exists(&t2)?);
+    assert_eq!(store.count_metadata_files(&loc2), 0);
+
+    // Regression: unmanaged tables still drop with default Adhoc drop_table.
+    let unmanaged = TableIdent::new(ns, "unmanaged_events")?;
+    let unmanaged_loc = catalog.default_table_location(&unmanaged)?;
+    catalog.create_table(
+        &unmanaged,
+        &empty_metadata(&unmanaged_loc, "34343434-5656-4787-8909-121212121212")?,
+    )?;
+    catalog.drop_table(&unmanaged, true)?;
+    assert!(!catalog.table_exists(&unmanaged)?);
+    assert_eq!(store.count_metadata_files(&unmanaged_loc), 0);
+    Ok(())
+}
+
+#[test]
+fn s3_cas_table_handle_commit_and_update_coordinate_write_origin_both_directions() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("coord_fence")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+
+    let ident = TableIdent::new(ns, "events")?;
+    let loc = catalog.default_table_location(&ident)?;
+    let mut raw = empty_metadata(&loc, "45454545-6767-4898-8a0a-bcdef0123456")?
+        .json()
+        .clone();
+    raw["properties"][MANAGED_BY_PROPERTY] = serde_json::json!(MANAGED_BY_POSTBERG);
+    let managed_v1 = TableMetadata::validate(raw)?;
+
+    // Direction 1: default Adhoc handle + explicit CommitOptions on commit_with_options /
+    // update_with_options.
+    let adhoc_handle = catalog.table_handle(ident.clone(), &loc)?;
+    assert_eq!(adhoc_handle.default_write_origin(), WriteOrigin::Adhoc);
+
+    // Adhoc options fail OwnershipConflict on create.
+    let err = commit_with_options(
+        &adhoc_handle,
+        CommitRequirement::Create,
+        &managed_v1,
+        &CommitOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+
+    // Managed("postberg") options on default Adhoc handle succeed on create.
+    let postberg_opts =
+        CommitOptions::default().with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG));
+    let CommitOutcome::Published(etag_v1) = commit_with_options(
+        &adhoc_handle,
+        CommitRequirement::Create,
+        &managed_v1,
+        &postberg_opts,
+    )?
+    else {
+        panic!("expected published v1");
+    };
+
+    // Reopened default Adhoc handle: Adhoc options fail, Managed("postberg") and Override
+    // options succeed via commit_with_options and update_with_options.
+    let reopened_adhoc = catalog.open_table_handle(ident.clone())?;
+    let v2 = append_snapshot(store.as_ref(), &managed_v1, 3001, 0, &[])?;
+    let err = commit_with_options(
+        &reopened_adhoc,
+        CommitRequirement::Version(&etag_v1),
+        &v2,
+        &CommitOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+    let CommitOutcome::Published(etag_v2) = commit_with_options(
+        &reopened_adhoc,
+        CommitRequirement::Version(&etag_v1),
+        &v2,
+        &postberg_opts,
+    )?
+    else {
+        panic!("expected published v2");
+    };
+    assert_ne!(etag_v2, etag_v1);
+
+    let CommitOutcome::Published(etag_v3) =
+        update_with_options(&reopened_adhoc, 1, &postberg_opts, |prior| {
+            append_snapshot(store.as_ref(), prior.unwrap(), 3002, 0, &[])
+        })?
+    else {
+        panic!("expected published v3");
+    };
+    assert_ne!(etag_v3, etag_v2);
+
+    let CommitOutcome::Published(etag_v4) = update_with_options(
+        &reopened_adhoc,
+        1,
+        &CommitOptions::default().with_write_origin(WriteOrigin::Override),
+        |prior| append_snapshot(store.as_ref(), prior.unwrap(), 3003, 0, &[]),
+    )?
+    else {
+        panic!("expected published v4");
+    };
+    assert_ne!(etag_v4, etag_v3);
+
+    // Direction 2: handle configured with with_write_origin(Managed("postberg")) + plain
+    // commit(&h, ...) / update(&h, ...) succeeds; Adhoc / wrong-owner handles fail.
+    let postberg_handle = catalog
+        .open_table_handle(ident.clone())?
+        .with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG));
+    let gooseflow_handle = catalog
+        .open_table_handle(ident.clone())?
+        .with_write_origin(WriteOrigin::managed(MANAGED_BY_GOOSEFLOW));
+
+    let loaded_v4 = catalog.load_table(&ident)?;
+    let v5 = append_snapshot(store.as_ref(), &loaded_v4.metadata, 3004, 0, &[])?;
+
+    for (handle, expected_writer) in [
+        (&reopened_adhoc, "adhoc"),
+        (&gooseflow_handle, MANAGED_BY_GOOSEFLOW),
+    ] {
+        let commit_err = commit(handle, CommitRequirement::Version(&etag_v4), &v5).unwrap_err();
+        assert_eq!(
+            commit_err.downcast_ref::<CatalogError>(),
+            Some(&CatalogError::OwnershipConflict {
+                table: ident.to_string(),
+                managed_by: MANAGED_BY_POSTBERG.to_owned(),
+                writer: expected_writer.to_owned(),
+            })
+        );
+        let update_err = update(handle, 1, |_| Ok(v5.clone())).unwrap_err();
+        assert_eq!(
+            update_err.downcast_ref::<CatalogError>(),
+            Some(&CatalogError::OwnershipConflict {
+                table: ident.to_string(),
+                managed_by: MANAGED_BY_POSTBERG.to_owned(),
+                writer: expected_writer.to_owned(),
+            })
+        );
+    }
+
+    // Explicit Adhoc options override even a postberg-configured handle.
+    let override_down_err = commit_with_options(
+        &postberg_handle,
+        CommitRequirement::Version(&etag_v4),
+        &v5,
+        &CommitOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        override_down_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+
+    let CommitOutcome::Published(etag_v5) =
+        commit(&postberg_handle, CommitRequirement::Version(&etag_v4), &v5)?
+    else {
+        panic!("expected published v5");
+    };
+    assert_ne!(etag_v5, etag_v4);
+
+    let CommitOutcome::Published(etag_v6) = update(&postberg_handle, 1, |prior| {
+        append_snapshot(store.as_ref(), prior.unwrap(), 3005, 0, &[])
+    })?
+    else {
+        panic!("expected published v6");
+    };
+    assert_ne!(etag_v6, etag_v5);
+    assert_eq!(catalog.load_table(&ident)?.pointer.metadata_version, 6);
+    Ok(())
+}
+
+#[test]
+fn s3_cas_unmanaged_to_managed_stamping_and_owner_relinquish() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("stamp_fence")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+
+    let ident = TableIdent::new(ns, "metrics")?;
+    let loc = catalog.default_table_location(&ident)?;
+    let unmanaged_v1 = empty_metadata(&loc, "56565656-7878-49a9-8b1b-cdef01234567")?;
+    let created = catalog.create_table(&ident, &unmanaged_v1)?;
+
+    // Build a proposal that stamps goose.managed_by=postberg onto the unmanaged table.
+    let mut stamped_json = created.metadata.json().clone();
+    stamped_json["properties"][MANAGED_BY_PROPERTY] = serde_json::json!(MANAGED_BY_POSTBERG);
+    let stamped_v2 = TableMetadata::validate(stamped_json)?;
+
+    // Adhoc and mismatched manager are rejected on commit_table* and S3CasTableHandle.
+    let err = catalog
+        .commit_table(&ident, &created.etag, &stamped_v2)
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+    let err = catalog
+        .commit_table_with_origin(
+            &ident,
+            &created.etag,
+            &stamped_v2,
+            &WriteOrigin::managed(MANAGED_BY_GOOSEFLOW),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: MANAGED_BY_GOOSEFLOW.to_owned(),
+        })
+    );
+
+    let adhoc_handle = catalog.open_table_handle(ident.clone())?;
+    let handle_err = adhoc_handle
+        .compare_and_swap(Some(&created.etag), &stamped_v2.to_bytes()?)
+        .unwrap_err();
+    assert_eq!(
+        handle_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+
+    // Owning manager (postberg) can claim the unmanaged table, then relinquish it.
+    let claimed = catalog.commit_table_with_origin(
+        &ident,
+        &created.etag,
+        &stamped_v2,
+        &WriteOrigin::managed(MANAGED_BY_POSTBERG),
+    )?;
+    assert_eq!(claimed.pointer.metadata_version, 2);
+
+    let mut relinquished_json = claimed.metadata.json().clone();
+    relinquished_json["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove(MANAGED_BY_PROPERTY);
+    let relinquished_v3 = TableMetadata::validate(relinquished_json)?;
+    let relinquished = catalog.commit_table_with_origin(
+        &ident,
+        &claimed.etag,
+        &relinquished_v3,
+        &WriteOrigin::managed(MANAGED_BY_POSTBERG),
+    )?;
+    assert_eq!(relinquished.pointer.metadata_version, 3);
+
+    // Now unmanaged again, Adhoc commits succeed.
+    let v4 = append_snapshot(store.as_ref(), &relinquished.metadata, 4001, 0, &[])?;
+    let committed = catalog.commit_table(&ident, &relinquished.etag, &v4)?;
+    assert_eq!(committed.pointer.metadata_version, 4);
+    Ok(())
+}
+
+#[test]
+fn s3_cas_rename_table_enforces_managed_by_ownership_fence() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store)?;
+    let ns = Namespace::single("rename_fence")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+
+    let src = TableIdent::new(ns.clone(), "src_managed")?;
+    let dst = TableIdent::new(ns.clone(), "dst_managed")?;
+    let dst2 = TableIdent::new(ns.clone(), "dst_managed_override")?;
+    let loc = catalog.default_table_location(&src)?;
+    let mut raw = empty_metadata(&loc, "67676767-8989-4aba-8c2c-def012345678")?
+        .json()
+        .clone();
+    raw["properties"][MANAGED_BY_PROPERTY] = serde_json::json!(MANAGED_BY_POSTBERG);
+    catalog.create_table(&src, &TableMetadata::validate(raw)?)?;
+
+    // Default Adhoc rename is rejected.
+    let adhoc_err = catalog.rename_table(&src, &dst).unwrap_err();
+    assert_eq!(
+        adhoc_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: src.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+    assert!(catalog.table_exists(&src)?);
+    assert!(!catalog.table_exists(&dst)?);
+
+    // Wrong manager is rejected via rename_table_with_origin and rename_table_with_options.
+    let wrong_err = catalog
+        .rename_table_with_origin(&src, &dst, &WriteOrigin::managed(MANAGED_BY_GOOSEFLOW))
+        .unwrap_err();
+    assert_eq!(
+        wrong_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: src.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: MANAGED_BY_GOOSEFLOW.to_owned(),
+        })
+    );
+
+    // Owning manager succeeds.
+    let renamed =
+        catalog.rename_table_with_origin(&src, &dst, &WriteOrigin::managed(MANAGED_BY_POSTBERG))?;
+    assert_eq!(renamed.ident, dst);
+    assert!(!catalog.table_exists(&src)?);
+    assert!(catalog.table_exists(&dst)?);
+
+    // Explicit Override succeeds via rename_table_with_options.
+    let overridden = catalog.rename_table_with_options(
+        &dst,
+        &dst2,
+        &CommitOptions::new().with_write_origin(WriteOrigin::Override),
+    )?;
+    assert_eq!(overridden.ident, dst2);
+    assert!(!catalog.table_exists(&dst)?);
+    assert!(catalog.table_exists(&dst2)?);
+
+    // Regression: unmanaged tables still rename with default Adhoc rename_table.
+    let u_src = TableIdent::new(ns.clone(), "u_src")?;
+    let u_dst = TableIdent::new(ns, "u_dst")?;
+    let u_loc = catalog.default_table_location(&u_src)?;
+    catalog.create_table(
+        &u_src,
+        &empty_metadata(&u_loc, "78787878-9a9a-4bcb-8d3d-ef0123456789")?,
+    )?;
+    catalog.rename_table(&u_src, &u_dst)?;
+    assert!(!catalog.table_exists(&u_src)?);
+    assert!(catalog.table_exists(&u_dst)?);
+    Ok(())
+}
+
+#[test]
+fn s3_cas_drop_table_uses_conditional_delete_if_match() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("drop_cas")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+
+    let ident = TableIdent::new(ns, "racing_drop")?;
+    let loc = catalog.default_table_location(&ident)?;
+    let v1 = empty_metadata(&loc, "89898989-abab-4cdc-8e4e-f0123456789a")?;
+    let created = catalog.create_table(&ident, &v1)?;
+
+    // Inject a concurrent commit that advances the table pointer right before
+    // drop_table_with_options calls delete_if_match.
+    let cat_hook = catalog.clone();
+    let ident_hook = ident.clone();
+    let store_hook = store.clone();
+    let etag_v1 = created.etag.clone();
+    let v1_clone = created.metadata.clone();
+    store.on_before_delete_if_match(
+        "racing_drop.json",
+        Box::new(move |_, _| {
+            let v2 = append_snapshot(store_hook.as_ref(), &v1_clone, 5001, 0, &[]).unwrap();
+            cat_hook.commit_table(&ident_hook, &etag_v1, &v2).unwrap();
+        }),
+    );
+
+    let err = catalog.drop_table(&ident, true).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<S3CasError>(),
+        Some(S3CasError::CommitConflict { table, expected_etag })
+            if table == &ident && expected_etag.as_deref() == Some(created.etag.as_str())
+    ));
+    // Table pointer and both metadata files must still be intact (not deleted or purged).
+    let loaded = catalog.load_table(&ident)?;
+    assert_eq!(loaded.pointer.metadata_version, 2);
+    assert_eq!(store.count_metadata_files(&loc), 2);
+    Ok(())
+}
+
+#[test]
+fn s3_cas_table_view_two_key_race_rolls_back_table_writes() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("race_sym")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+
+    let view_req = || {
+        CreateViewRequest::new(
+            Schema::new(0, vec![Field::new(1, "id", "long", true)]),
+            vec![ViewRepresentation::goose_sql("SELECT 1 AS id")],
+            vec!["race_sym".into()],
+            1_700_000_000_000,
+        )
+    };
+
+    // 1. Race during S3CasCatalog::create_table: concurrent view appears right after table pointer
+    //    write -> pointer & staged metadata rolled back, AlreadyExists returned.
+    let t1 = TableIdent::new(ns.clone(), "race_create")?;
+    let loc1 = catalog.default_table_location(&t1)?;
+    let m1 = empty_metadata(&loc1, "9a9a9a9a-bcbc-4ded-8f5f-0123456789ab")?;
+    {
+        let cat_hook = catalog.clone();
+        let t1_hook = t1.clone();
+        let req = view_req();
+        store.on_after_put_if_not_exists(
+            "race_create.json",
+            Box::new(move |_, _| {
+                // Simulate concurrent view writer bypassing pre-check by writing view key.
+                let view_path = format!("{WAREHOUSE}/_catalog/views/race_sym/race_create.json");
+                let meta = goose_iceberg_spec::ViewMetadata::create(
+                    "fa6506c3-7681-40c8-86dc-e36561f83385",
+                    cat_hook.default_view_location(&t1_hook).unwrap(),
+                    req.schema,
+                    req.representations,
+                    req.default_catalog,
+                    req.default_namespace,
+                    req.properties,
+                    req.timestamp_ms,
+                )
+                .unwrap();
+                cat_hook
+                    .store()
+                    .put_if_not_exists(&view_path, &meta.to_bytes().unwrap())
+                    .unwrap();
+            }),
+        );
+    }
+    let err = catalog.create_table(&t1, &m1).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(t1.to_string()))
+    );
+    assert!(!catalog.table_exists(&t1)?);
+    assert!(catalog.view_exists(&t1)?);
+    assert_eq!(store.count_metadata_files(&loc1), 0);
+
+    // 2. Race during S3CasCatalog::rename_table_with_options: concurrent view appears at
+    //    destination right after destination pointer write -> destination rolled back, source
+    //    preserved.
+    let src = TableIdent::new(ns.clone(), "race_rename_src")?;
+    let dst = TableIdent::new(ns.clone(), "race_rename_dst")?;
+    let src_loc = catalog.default_table_location(&src)?;
+    let m_src = empty_metadata(&src_loc, "abababab-cdcd-4efe-8060-123456789abc")?;
+    catalog.create_table(&src, &m_src)?;
+    {
+        let cat_hook = catalog.clone();
+        let dst_hook = dst.clone();
+        let req = view_req();
+        store.on_after_put_if_not_exists(
+            "race_rename_dst.json",
+            Box::new(move |_, _| {
+                let view_path = format!("{WAREHOUSE}/_catalog/views/race_sym/race_rename_dst.json");
+                let meta = goose_iceberg_spec::ViewMetadata::create(
+                    "fa6506c3-7681-40c8-86dc-e36561f83386",
+                    cat_hook.default_view_location(&dst_hook).unwrap(),
+                    req.schema,
+                    req.representations,
+                    req.default_catalog,
+                    req.default_namespace,
+                    req.properties,
+                    req.timestamp_ms,
+                )
+                .unwrap();
+                cat_hook
+                    .store()
+                    .put_if_not_exists(&view_path, &meta.to_bytes().unwrap())
+                    .unwrap();
+            }),
+        );
+    }
+    let err = catalog.rename_table(&src, &dst).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(dst.to_string()))
+    );
+    assert!(catalog.table_exists(&src)?);
+    assert!(!catalog.table_exists(&dst)?);
+    assert!(catalog.view_exists(&dst)?);
+
+    // 3. Race during S3CasTableHandle::compare_and_swap(None): concurrent view appears right after
+    //    handle pointer write -> pointer & staged metadata rolled back.
+    let t3 = TableIdent::new(ns, "race_handle_create")?;
+    let loc3 = catalog.default_table_location(&t3)?;
+    let m3 = empty_metadata(&loc3, "bcbcbcbc-dede-4f0f-8171-23456789abcd")?;
+    let handle = catalog.table_handle(t3.clone(), &loc3)?;
+    {
+        let cat_hook = catalog.clone();
+        let t3_hook = t3.clone();
+        let req = view_req();
+        store.on_after_put_if_not_exists(
+            "race_handle_create.json",
+            Box::new(move |_, _| {
+                let view_path =
+                    format!("{WAREHOUSE}/_catalog/views/race_sym/race_handle_create.json");
+                let meta = goose_iceberg_spec::ViewMetadata::create(
+                    "fa6506c3-7681-40c8-86dc-e36561f83387",
+                    cat_hook.default_view_location(&t3_hook).unwrap(),
+                    req.schema,
+                    req.representations,
+                    req.default_catalog,
+                    req.default_namespace,
+                    req.properties,
+                    req.timestamp_ms,
+                )
+                .unwrap();
+                cat_hook
+                    .store()
+                    .put_if_not_exists(&view_path, &meta.to_bytes().unwrap())
+                    .unwrap();
+            }),
+        );
+    }
+    let err = handle.compare_and_swap(None, &m3.to_bytes()?).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(t3.to_string()))
+    );
+    assert!(!catalog.table_exists(&t3)?);
+    assert!(catalog.view_exists(&t3)?);
+    assert_eq!(store.count_metadata_files(&loc3), 0);
     Ok(())
 }

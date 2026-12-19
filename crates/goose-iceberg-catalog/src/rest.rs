@@ -14,32 +14,46 @@
 
 //! Iceberg REST v1. Versions are metadata locations. The server publishes
 //! metadata from the updates, while callers stage immutable files through ObjectIO.
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
+use goose_iceberg_spec::Schema;
 use goose_iceberg_spec::TableMetadata;
+use goose_iceberg_spec::ViewMetadata;
+use goose_iceberg_spec::ViewVersion;
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderName;
 use reqwest::header::HeaderValue;
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
 use crate::Catalog;
+use crate::CatalogError;
 use crate::Conflict;
+use crate::CreateViewRequest;
 use crate::DurabilityUncertain;
+use crate::LoadedView;
+use crate::Namespace;
 use crate::ObjectIO;
+use crate::ReplaceViewRequest;
+use crate::TableIdent;
+use crate::ViewCatalog;
 use crate::http;
 
 pub struct RestCatalog {
     client: Client,
     headers: HeaderMap,
+    root: String,
     collection: String,
     url: String,
     namespace: Vec<String>,
@@ -90,6 +104,7 @@ impl RestCatalog {
         Ok(Self {
             client: http::client(endpoint)?,
             headers: HeaderMap::new(),
+            root,
             url: format!("{collection}/{}", http::encode(name)),
             collection,
             namespace: namespace.iter().map(|s| s.to_string()).collect(),
@@ -152,6 +167,306 @@ impl RestCatalog {
         );
         Ok(table.json()["table-uuid"].clone())
     }
+
+    fn views_collection_url(&self, namespace: &Namespace) -> Result<String> {
+        validate_rest_namespace(namespace)?;
+        Ok(format!(
+            "{}/namespaces/{}/views",
+            self.root,
+            http::encode(&namespace.levels().join("\u{1f}"))
+        ))
+    }
+
+    fn view_url(&self, ident: &TableIdent) -> Result<String> {
+        let collection = self.views_collection_url(&ident.namespace)?;
+        ensure!(
+            valid_rest_segment(&ident.name),
+            "invalid REST view identifier"
+        );
+        Ok(format!("{collection}/{}", http::encode(&ident.name)))
+    }
+
+    fn decode_load_view(&self, ident: &TableIdent, body: Value) -> Result<LoadedView> {
+        let response: RestLoadViewResponse = serde_json::from_value(body)?;
+        let metadata = match response.metadata {
+            Some(metadata) => {
+                metadata.validate()?;
+                metadata
+            }
+            None => {
+                let loc = response
+                    .metadata_location
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .context("REST view response missing metadata and metadata-location")?;
+                ViewMetadata::parse(&self.get(loc)?)?
+            }
+        };
+        Ok(LoadedView {
+            ident: ident.clone(),
+            metadata,
+            etag: response.metadata_location.clone(),
+            metadata_location: response.metadata_location,
+        })
+    }
+
+    /// List all Iceberg views in `namespace` (`GET /v1/{prefix}/namespaces/{ns}/views`).
+    pub fn list_views(&self, namespace: &Namespace) -> Result<Vec<TableIdent>> {
+        let url = self.views_collection_url(namespace)?;
+        let req = self
+            .client
+            .get(&url)
+            .headers(self.headers.clone())
+            .build()?;
+        let response = http::send_view(&self.client, req, false)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(CatalogError::NotFound(namespace.to_string()).into());
+        }
+        let parsed: RestListViewsResponse = serde_json::from_value(http::json(response)?)?;
+        let mut views = Vec::with_capacity(parsed.identifiers.len());
+        for item in parsed.identifiers {
+            let ns = Namespace::new(item.namespace)?;
+            views.push(TableIdent::new(ns, item.name)?);
+        }
+        views.sort();
+        Ok(views)
+    }
+
+    /// Create an Iceberg View v1 (`POST /v1/{prefix}/namespaces/{ns}/views`).
+    pub fn create_view(
+        &self,
+        ident: &TableIdent,
+        request: CreateViewRequest,
+    ) -> Result<LoadedView> {
+        let url = self.views_collection_url(&ident.namespace)?;
+        ensure!(
+            valid_rest_segment(&ident.name),
+            "invalid REST view identifier"
+        );
+        let preview = ViewMetadata::create(
+            uuid::Uuid::new_v4().to_string(),
+            request
+                .location
+                .clone()
+                .unwrap_or_else(|| self.location.clone()),
+            request.schema.clone(),
+            request.representations.clone(),
+            request.default_catalog.clone(),
+            request.default_namespace.clone(),
+            request.properties.clone(),
+            request.timestamp_ms,
+        )?;
+        let version = preview.current_version()?;
+        let payload = RestCreateViewPayload {
+            name: &ident.name,
+            location: request.location.as_deref(),
+            schema: &request.schema,
+            view_version: version,
+            properties: &request.properties,
+        };
+        let req = self
+            .client
+            .post(&url)
+            .headers(self.headers.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&payload)?)
+            .build()?;
+        let response = match http::send_view(&self.client, req, true) {
+            Ok(resp) => resp,
+            Err(err) if err.is::<Conflict>() => {
+                return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+            }
+            Err(err) => return Err(err),
+        };
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(CatalogError::NotFound(ident.namespace.to_string()).into());
+        }
+        let body = http::json(response).context(DurabilityUncertain)?;
+        self.decode_load_view(ident, body)
+    }
+
+    /// Load an Iceberg View v1 (`GET /v1/{prefix}/namespaces/{ns}/views/{view}`).
+    pub fn load_view(&self, ident: &TableIdent) -> Result<LoadedView> {
+        let url = self.view_url(ident)?;
+        let req = self
+            .client
+            .get(&url)
+            .headers(self.headers.clone())
+            .build()?;
+        let response = http::send_view(&self.client, req, false)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(CatalogError::NotFound(ident.to_string()).into());
+        }
+        self.decode_load_view(ident, http::json(response)?)
+    }
+
+    /// Atomically replace an Iceberg View v1 (`POST /v1/{prefix}/namespaces/{ns}/views/{view}`).
+    pub fn replace_view(
+        &self,
+        ident: &TableIdent,
+        request: ReplaceViewRequest,
+    ) -> Result<LoadedView> {
+        let url = self.view_url(ident)?;
+        let loaded = self.load_view(ident)?;
+        if let Some(expected) = request.expected_etag.as_deref() {
+            ensure!(!expected.is_empty(), "expected ETag cannot be empty");
+            if loaded.etag.as_deref() != Some(expected) {
+                return Err(CatalogError::CommitConflict {
+                    resource: ident.to_string(),
+                    detail: format!("expected etag {expected}"),
+                }
+                .into());
+            }
+        }
+        let next = loaded.metadata.replace(
+            request.schema,
+            request.representations,
+            request.default_catalog,
+            request.default_namespace,
+            request.properties,
+            request.timestamp_ms,
+        )?;
+        next.validate_transition(&loaded.metadata)?;
+
+        const LAST_ADDED_ID: i32 = -1;
+        let requirements = vec![json!({
+            "type": "assert-view-uuid",
+            "uuid": loaded.metadata.view_uuid,
+        })];
+        let mut updates = Vec::new();
+        let prior_schema_ids: BTreeSet<i32> = loaded
+            .metadata
+            .schemas
+            .iter()
+            .map(|s| s.schema_id)
+            .collect();
+        let mut added_schema_id = None;
+        for schema in &next.schemas {
+            if !prior_schema_ids.contains(&schema.schema_id) {
+                added_schema_id = Some(schema.schema_id);
+                updates.push(json!({
+                    "action": "add-schema",
+                    "schema": schema,
+                }));
+            }
+        }
+        let mut new_version = next.current_version()?.clone();
+        if added_schema_id == Some(new_version.schema_id) {
+            new_version.schema_id = LAST_ADDED_ID;
+        }
+        updates.push(json!({
+            "action": "add-view-version",
+            "view-version": new_version,
+        }));
+        updates.push(json!({
+            "action": "set-current-view-version",
+            "view-version-id": LAST_ADDED_ID,
+        }));
+
+        let mut set_props = BTreeMap::new();
+        for (k, v) in &next.properties {
+            if loaded.metadata.properties.get(k) != Some(v) {
+                set_props.insert(k.clone(), v.clone());
+            }
+        }
+        if !set_props.is_empty() {
+            updates.push(json!({
+                "action": "set-properties",
+                "updates": set_props,
+            }));
+        }
+        let removals: Vec<&String> = loaded
+            .metadata
+            .properties
+            .keys()
+            .filter(|k| !next.properties.contains_key(*k))
+            .collect();
+        if !removals.is_empty() {
+            updates.push(json!({
+                "action": "remove-properties",
+                "removals": removals,
+            }));
+        }
+
+        let payload = json!({
+            "identifier": {
+                "namespace": ident.namespace.levels(),
+                "name": ident.name,
+            },
+            "requirements": requirements,
+            "updates": updates,
+        });
+        let req = self
+            .client
+            .post(&url)
+            .headers(self.headers.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&payload)?)
+            .build()?;
+        let response = match http::send_view(&self.client, req, true) {
+            Ok(resp) => resp,
+            Err(err) if err.is::<Conflict>() => {
+                return Err(CatalogError::CommitConflict {
+                    resource: ident.to_string(),
+                    detail: "concurrent view modification".into(),
+                }
+                .into());
+            }
+            Err(err) => return Err(err),
+        };
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(CatalogError::NotFound(ident.to_string()).into());
+        }
+        let body = http::json(response).context(DurabilityUncertain)?;
+        self.decode_load_view(ident, body)
+    }
+
+    /// Drop an Iceberg View v1 (`DELETE /v1/{prefix}/namespaces/{ns}/views/{view}`).
+    pub fn drop_view(&self, ident: &TableIdent) -> Result<()> {
+        let url = self.view_url(ident)?;
+        let req = self
+            .client
+            .delete(&url)
+            .headers(self.headers.clone())
+            .build()?;
+        let response = match http::send_view(&self.client, req, true) {
+            Ok(resp) => resp,
+            Err(err) if err.is::<Conflict>() => {
+                return Err(CatalogError::CommitConflict {
+                    resource: ident.to_string(),
+                    detail: "concurrent view modification".into(),
+                }
+                .into());
+            }
+            Err(err) => return Err(err),
+        };
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(CatalogError::NotFound(ident.to_string()).into());
+        }
+        Ok(())
+    }
+}
+
+impl ViewCatalog for RestCatalog {
+    fn create_view(&self, ident: &TableIdent, request: CreateViewRequest) -> Result<LoadedView> {
+        RestCatalog::create_view(self, ident, request)
+    }
+
+    fn replace_view(&self, ident: &TableIdent, request: ReplaceViewRequest) -> Result<LoadedView> {
+        RestCatalog::replace_view(self, ident, request)
+    }
+
+    fn load_view(&self, ident: &TableIdent) -> Result<LoadedView> {
+        RestCatalog::load_view(self, ident)
+    }
+
+    fn drop_view(&self, ident: &TableIdent) -> Result<()> {
+        RestCatalog::drop_view(self, ident)
+    }
+
+    fn list_views(&self, namespace: &Namespace) -> Result<Vec<TableIdent>> {
+        RestCatalog::list_views(self, namespace)
+    }
 }
 
 impl ObjectIO for RestCatalog {
@@ -168,6 +483,9 @@ impl ObjectIO for RestCatalog {
 impl Catalog for RestCatalog {
     fn location(&self) -> &str {
         &self.location
+    }
+    fn table_name(&self) -> String {
+        format!("{}.{}", self.namespace.join("."), self.name)
     }
     fn same_location(&self, other: &str) -> Result<bool> {
         Ok(self.location == other.trim_end_matches('/'))
@@ -226,6 +544,50 @@ impl Catalog for RestCatalog {
             .context(DurabilityUncertain)?
             .into())
     }
+}
+
+fn valid_rest_segment(s: &str) -> bool {
+    !matches!(s, "" | "." | "..") && !s.contains('\u{1f}')
+}
+
+fn validate_rest_namespace(namespace: &Namespace) -> Result<()> {
+    ensure!(
+        !namespace.levels().is_empty() && namespace.levels().iter().all(|s| valid_rest_segment(s)),
+        "invalid REST namespace identifier"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct RestViewIdentifier {
+    namespace: Vec<String>,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestListViewsResponse {
+    #[serde(default)]
+    identifiers: Vec<RestViewIdentifier>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct RestCreateViewPayload<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<&'a str>,
+    schema: &'a Schema,
+    view_version: &'a ViewVersion,
+    properties: &'a BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct RestLoadViewResponse {
+    #[serde(default)]
+    metadata_location: Option<String>,
+    #[serde(default)]
+    metadata: Option<ViewMetadata>,
 }
 
 fn items<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {

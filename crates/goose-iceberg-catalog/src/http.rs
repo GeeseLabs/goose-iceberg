@@ -90,6 +90,33 @@ pub fn send(client: &Client, request: Request, publication: bool) -> Result<Resp
     Ok(response)
 }
 
+#[cfg(feature = "rest")]
+pub fn send_view(client: &Client, request: Request, publication: bool) -> Result<Response> {
+    let response = match client.execute(request) {
+        Err(e) if publication && !e.is_connect() && !e.is_builder() => {
+            return Err(e).context(DurabilityUncertain);
+        }
+        result => result?,
+    };
+    let status = response.status();
+    if status == StatusCode::CONFLICT {
+        return Err(Conflict.into());
+    }
+    if status == StatusCode::NOT_FOUND {
+        return Ok(response);
+    }
+    if publication
+        && (status.is_server_error()
+            || matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::ACCEPTED))
+    {
+        return Err(anyhow::anyhow!("catalog returned {status}")).context(DurabilityUncertain);
+    }
+    if !status.is_success() {
+        bail!("catalog rejected request: {status}");
+    }
+    Ok(response)
+}
+
 pub fn json(response: Response) -> Result<Value> {
     ensure!(
         response.status().is_success(),

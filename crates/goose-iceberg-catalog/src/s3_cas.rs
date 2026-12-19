@@ -19,6 +19,7 @@
 //!
 //! - Namespace marker: `W/_catalog/namespaces/<encoded-levels>/_namespace.json`
 //! - Table pointer: `W/_catalog/tables/<encoded-levels>/<encoded-table>.json`
+//! - View metadata: `W/_catalog/views/<encoded-levels>/<encoded-view>.json`
 //! - Immutable metadata: `<table-location>/metadata/v<version>-<uuid>.metadata.json`
 //!
 //! Every identifier segment is percent-encoded so that `.` is escaped (`%2E`).
@@ -35,6 +36,7 @@ use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 use goose_iceberg_spec::TableMetadata;
+use goose_iceberg_spec::ViewMetadata;
 use percent_encoding::AsciiSet;
 use percent_encoding::NON_ALPHANUMERIC;
 use percent_encoding::percent_decode_str;
@@ -44,9 +46,17 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::Catalog;
+use crate::CatalogError;
+use crate::CommitOptions;
 use crate::Conflict;
+use crate::CreateViewRequest;
 use crate::DurabilityUncertain;
+use crate::LoadedView;
 use crate::ObjectIO;
+use crate::ReplaceViewRequest;
+use crate::ViewCatalog;
+use crate::WriteOrigin;
+use crate::check_managed_table_write;
 use crate::validate_transition;
 
 const POINTER_FORMAT_VERSION: u32 = 1;
@@ -102,6 +112,22 @@ pub trait CasObjectStore: ObjectIO {
     /// Delete an object. Deleting a missing object must succeed.
     fn delete(&self, path: &str) -> Result<()>;
 
+    /// Conditionally delete an object only if its current ETag matches `expected_etag`.
+    ///
+    /// Backends supporting native conditional delete can override this method.
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite> {
+        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+        match self.get_with_etag(path)? {
+            Some(obj) if obj.etag == expected_etag => {
+                self.delete(path)?;
+                Ok(ConditionalWrite::Written {
+                    etag: expected_etag.to_owned(),
+                })
+            }
+            _ => Ok(ConditionalWrite::PreconditionFailed),
+        }
+    }
+
     /// List absolute object locations under `prefix`, sorted lexically.
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>>;
 }
@@ -150,7 +176,7 @@ impl Namespace {
         }
     }
 
-    fn encoded_path(&self) -> String {
+    pub(crate) fn encoded_path(&self) -> String {
         self.levels
             .iter()
             .map(|level| encode_segment(level))
@@ -515,6 +541,11 @@ impl S3CasCatalog {
             return Err(S3CasError::NamespaceNotEmpty(namespace.clone()).into());
         }
 
+        let views_prefix = format!("{}/{}/", self.views_root(), namespace.encoded_path());
+        if !self.store.list_prefix(&views_prefix)?.is_empty() {
+            return Err(S3CasError::NamespaceNotEmpty(namespace.clone()).into());
+        }
+
         let ns_prefix = format!("{}/{}/", self.namespaces_root(), namespace.encoded_path());
         for path in self.store.list_prefix(&ns_prefix)? {
             if path != marker_path {
@@ -539,6 +570,9 @@ impl S3CasCatalog {
         if !self.namespace_exists(&ident.namespace)? {
             return Err(S3CasError::NamespaceNotFound(ident.namespace.clone()).into());
         }
+        if self.view_exists(ident)? {
+            return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+        }
         let table_location = extract_table_location(metadata)?;
         let table_uuid = extract_table_uuid(metadata)?;
         validate_transition(self.store.as_ref(), None, metadata)?;
@@ -556,19 +590,26 @@ impl S3CasCatalog {
         let pointer_path = self.table_pointer_path(ident);
         let pointer_bytes = serde_json::to_vec(&pointer)?;
 
-        match self.store.put_if_not_exists(&pointer_path, &pointer_bytes) {
-            Ok(ConditionalWrite::Written { etag }) => Ok(CommittedTable {
-                ident: ident.clone(),
-                etag,
-                pointer,
-                metadata: metadata.clone(),
-            }),
+        let etag = match self.store.put_if_not_exists(&pointer_path, &pointer_bytes) {
+            Ok(ConditionalWrite::Written { etag }) => etag,
             Ok(ConditionalWrite::PreconditionFailed) => {
                 let _ = self.store.delete(&metadata_location);
-                Err(S3CasError::TableAlreadyExists(ident.clone()).into())
+                return Err(S3CasError::TableAlreadyExists(ident.clone()).into());
             }
-            Err(err) => Err(err.context(DurabilityUncertain)),
+            Err(err) => return Err(err.context(DurabilityUncertain)),
+        };
+        // Linearize against a concurrent create_view on the same identifier.
+        if self.view_exists(ident)? {
+            let _ = self.store.delete(&pointer_path);
+            let _ = self.store.delete(&metadata_location);
+            return Err(CatalogError::AlreadyExists(ident.to_string()).into());
         }
+        Ok(CommittedTable {
+            ident: ident.clone(),
+            etag,
+            pointer,
+            metadata: metadata.clone(),
+        })
     }
 
     /// Load a table pointer (with its current ETag) and its referenced Iceberg metadata.
@@ -637,17 +678,51 @@ impl S3CasCatalog {
 
     /// Atomically advance a table to `next` using `If-Match: expected_etag`.
     ///
-    /// Performs full Iceberg transition validation before staging the immutable
-    /// metadata file. On a definitive CAS conflict (`412` / `409`), the newly
-    /// staged metadata file is deleted on a best-effort basis and
-    /// [`S3CasError::CommitConflict`] is returned. On an uncertain transport
-    /// error, the staged metadata file is preserved and the error is wrapped
-    /// with [`DurabilityUncertain`].
+    /// Performs ownership-fence enforcement (defaulting to [`crate::WriteOrigin::Adhoc`])
+    /// and full Iceberg transition validation before staging the immutable
+    /// metadata file. Use [`Self::commit_table_with_options`] for managed
+    /// writers or operator overrides.
     pub fn commit_table(
         &self,
         ident: &TableIdent,
         expected_etag: &str,
         next: &TableMetadata,
+    ) -> Result<CommittedTable> {
+        self.commit_table_with_options(ident, expected_etag, next, &CommitOptions::default())
+    }
+
+    /// Atomically advance a table to `next` using `If-Match: expected_etag` and
+    /// an explicit [`WriteOrigin`].
+    pub fn commit_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        next: &TableMetadata,
+        origin: &WriteOrigin,
+    ) -> Result<CommittedTable> {
+        self.commit_table_with_options(
+            ident,
+            expected_etag,
+            next,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Atomically advance a table to `next` using `If-Match: expected_etag` and
+    /// explicit [`CommitOptions`].
+    ///
+    /// Performs ownership-fence enforcement and full Iceberg transition
+    /// validation before staging the immutable metadata file. On a definitive
+    /// CAS conflict (`412` / `409`), the newly staged metadata file is deleted
+    /// on a best-effort basis and [`S3CasError::CommitConflict`] is returned.
+    /// On an uncertain transport error, the staged metadata file is preserved
+    /// and the error is wrapped with [`DurabilityUncertain`].
+    pub fn commit_table_with_options(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        next: &TableMetadata,
+        options: &CommitOptions,
     ) -> Result<CommittedTable> {
         validate_ident(ident)?;
         ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
@@ -659,6 +734,9 @@ impl S3CasCatalog {
             }
             .into());
         }
+
+        check_managed_table_write(&ident.to_string(), &loaded.metadata, &options.write_origin)?;
+        check_managed_table_write(&ident.to_string(), next, &options.write_origin)?;
 
         let prior_location = extract_table_location(&loaded.metadata)?;
         let next_location = extract_table_location(next)?;
@@ -709,17 +787,52 @@ impl S3CasCatalog {
 
     /// Drop a table pointer and, when `purge` is `true`, delete objects under
     /// the table's location after the pointer has been removed.
+    ///
+    /// Enforces the `goose.managed_by` ownership fence using
+    /// [`WriteOrigin::Adhoc`] by default. Use [`Self::drop_table_with_options`]
+    /// or [`Self::drop_table_with_origin`] for managed drops or operator
+    /// overrides.
     pub fn drop_table(&self, ident: &TableIdent, purge: bool) -> Result<()> {
+        self.drop_table_with_options(ident, purge, &CommitOptions::default())
+    }
+
+    /// Drop a table pointer with an explicit [`WriteOrigin`] and, when `purge`
+    /// is `true`, delete objects under the table's location after the pointer
+    /// has been removed.
+    pub fn drop_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        purge: bool,
+        origin: &WriteOrigin,
+    ) -> Result<()> {
+        self.drop_table_with_options(
+            ident,
+            purge,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Drop a table pointer with explicit [`CommitOptions`] and, when `purge`
+    /// is `true`, delete objects under the table's location after the pointer
+    /// has been removed.
+    pub fn drop_table_with_options(
+        &self,
+        ident: &TableIdent,
+        purge: bool,
+        options: &CommitOptions,
+    ) -> Result<()> {
         validate_ident(ident)?;
         let pointer_path = self.table_pointer_path(ident);
         let obj = self
             .store
             .get_with_etag(&pointer_path)?
             .ok_or_else(|| S3CasError::TableNotFound(ident.clone()))?;
+        let pointer = parse_table_pointer(&pointer_path, &obj.bytes)?;
+        let raw = self.store.get(&pointer.metadata_location)?;
+        let metadata = TableMetadata::parse(&raw)?;
+        check_managed_table_write(&ident.to_string(), &metadata, &options.write_origin)?;
+
         let purge_prefix = if purge {
-            let pointer = parse_table_pointer(&pointer_path, &obj.bytes)?;
-            let raw = self.store.get(&pointer.metadata_location)?;
-            let metadata = TableMetadata::parse(&raw)?;
             let table_location = extract_table_location(&metadata)?;
             let catalog_root = self.catalog_root();
             ensure!(
@@ -732,7 +845,17 @@ impl S3CasCatalog {
             None
         };
 
-        self.store.delete(&pointer_path)?;
+        match self.store.delete_if_match(&pointer_path, &obj.etag) {
+            Ok(ConditionalWrite::Written { .. }) => {}
+            Ok(ConditionalWrite::PreconditionFailed) => {
+                return Err(S3CasError::CommitConflict {
+                    table: ident.clone(),
+                    expected_etag: Some(obj.etag),
+                }
+                .into());
+            }
+            Err(err) => return Err(err.context(DurabilityUncertain)),
+        }
 
         if let Some(prefix) = purge_prefix {
             for path in self.store.list_prefix(&prefix)? {
@@ -744,24 +867,59 @@ impl S3CasCatalog {
 
     /// Rename a table pointer from `from` to `to`.
     ///
-    /// Creates the target pointer atomically with `If-None-Match: *`, then
-    /// verifies that the source pointer's ETag has not changed before deleting
-    /// the source pointer. If a concurrent commit or drop modified `from`
-    /// between read and delete, the newly created `to` pointer is rolled back
-    /// and [`S3CasError::CommitConflict`] is returned.
+    /// Enforces the `goose.managed_by` ownership fence using
+    /// [`WriteOrigin::Adhoc`] by default. Use [`Self::rename_table_with_options`]
+    /// or [`Self::rename_table_with_origin`] for managed renames or operator
+    /// overrides.
     pub fn rename_table(&self, from: &TableIdent, to: &TableIdent) -> Result<LoadedTable> {
+        self.rename_table_with_options(from, to, &CommitOptions::default())
+    }
+
+    /// Rename a table pointer from `from` to `to` with an explicit [`WriteOrigin`].
+    pub fn rename_table_with_origin(
+        &self,
+        from: &TableIdent,
+        to: &TableIdent,
+        origin: &WriteOrigin,
+    ) -> Result<LoadedTable> {
+        self.rename_table_with_options(
+            from,
+            to,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Rename a table pointer from `from` to `to` with explicit [`CommitOptions`].
+    ///
+    /// Checks the `goose.managed_by` ownership fence against the loaded source
+    /// metadata before creating the target pointer atomically with
+    /// `If-None-Match: *`, then conditionally deletes the source pointer with
+    /// `If-Match`. If a concurrent commit, drop, or view creation interferes,
+    /// the newly created `to` pointer is rolled back.
+    pub fn rename_table_with_options(
+        &self,
+        from: &TableIdent,
+        to: &TableIdent,
+        options: &CommitOptions,
+    ) -> Result<LoadedTable> {
         validate_ident(from)?;
         validate_ident(to)?;
         if from == to {
-            return self.load_table(from);
+            let src = self.load_table(from)?;
+            check_managed_table_write(&from.to_string(), &src.metadata, &options.write_origin)?;
+            return Ok(src);
         }
         if !self.namespace_exists(&to.namespace)? {
             return Err(S3CasError::NamespaceNotFound(to.namespace.clone()).into());
+        }
+        if self.view_exists(to)? {
+            return Err(CatalogError::AlreadyExists(to.to_string()).into());
         }
 
         let from_path = self.table_pointer_path(from);
         let to_path = self.table_pointer_path(to);
         let src = self.load_table(from)?;
+        check_managed_table_write(&from.to_string(), &src.metadata, &options.write_origin)?;
         let pointer_bytes = serde_json::to_vec(&src.pointer)?;
 
         let dst_etag = match self.store.put_if_not_exists(&to_path, &pointer_bytes) {
@@ -772,13 +930,15 @@ impl S3CasCatalog {
             Err(err) => return Err(err.context(DurabilityUncertain)),
         };
 
-        match self.store.get_with_etag(&from_path)? {
-            Some(current) if current.etag == src.etag => {
-                if let Err(err) = self.store.delete(&from_path) {
-                    return Err(err.context(DurabilityUncertain));
-                }
-            }
-            _ => {
+        // Linearize against a concurrent create_view on the destination identifier.
+        if self.view_exists(to)? {
+            let _ = self.store.delete(&to_path);
+            return Err(CatalogError::AlreadyExists(to.to_string()).into());
+        }
+
+        match self.store.delete_if_match(&from_path, &src.etag) {
+            Ok(ConditionalWrite::Written { .. }) => {}
+            Ok(ConditionalWrite::PreconditionFailed) => {
                 let _ = self.store.delete(&to_path);
                 return Err(S3CasError::CommitConflict {
                     table: from.clone(),
@@ -786,6 +946,7 @@ impl S3CasCatalog {
                 }
                 .into());
             }
+            Err(err) => return Err(err.context(DurabilityUncertain)),
         }
 
         Ok(LoadedTable {
@@ -795,6 +956,207 @@ impl S3CasCatalog {
             metadata: src.metadata,
             raw_metadata: src.raw_metadata,
         })
+    }
+
+    /// Compute the default view metadata location under the warehouse root.
+    pub fn default_view_location(&self, ident: &TableIdent) -> Result<String> {
+        self.default_table_location(ident)
+    }
+
+    /// Return whether a view at `ident` exists in the catalog.
+    pub fn view_exists(&self, ident: &TableIdent) -> Result<bool> {
+        validate_ident(ident)?;
+        Ok(self.store.get_with_etag(&self.view_path(ident))?.is_some())
+    }
+
+    /// Atomically create an Iceberg View Spec v1 entry using `If-None-Match: *`.
+    ///
+    /// Fails with [`CatalogError::AlreadyExists`] if either a view or a table
+    /// already exists at `ident`.
+    pub fn create_view(
+        &self,
+        ident: &TableIdent,
+        request: CreateViewRequest,
+    ) -> Result<LoadedView> {
+        validate_ident(ident)?;
+        if !self.namespace_exists(&ident.namespace)? {
+            return Err(S3CasError::NamespaceNotFound(ident.namespace.clone()).into());
+        }
+        if self.table_exists(ident)? {
+            return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+        }
+        let location = match request.location {
+            Some(loc) => normalize_warehouse(&loc)?,
+            None => self.default_view_location(ident)?,
+        };
+        let metadata = ViewMetadata::create(
+            Uuid::new_v4().to_string(),
+            location,
+            request.schema,
+            request.representations,
+            request.default_catalog,
+            request.default_namespace,
+            request.properties,
+            request.timestamp_ms,
+        )?;
+        let bytes = metadata.to_bytes()?;
+        let path = self.view_path(ident);
+        let etag = match self.store.put_if_not_exists(&path, &bytes) {
+            Ok(ConditionalWrite::Written { etag }) => etag,
+            Ok(ConditionalWrite::PreconditionFailed) => {
+                return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+            }
+            Err(err) => return Err(err.context(DurabilityUncertain)),
+        };
+        // Linearize against a concurrent create_table on the same identifier.
+        if self.table_exists(ident)? {
+            let _ = self.store.delete(&path);
+            return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+        }
+        Ok(LoadedView {
+            ident: ident.clone(),
+            metadata,
+            etag: Some(etag),
+            metadata_location: Some(path),
+        })
+    }
+
+    /// Load an Iceberg View Spec v1 entry together with its current ETag.
+    pub fn load_view(&self, ident: &TableIdent) -> Result<LoadedView> {
+        validate_ident(ident)?;
+        let path = self.view_path(ident);
+        let obj = self
+            .store
+            .get_with_etag(&path)?
+            .ok_or_else(|| CatalogError::NotFound(ident.to_string()))?;
+        let metadata = ViewMetadata::parse(&obj.bytes)?;
+        Ok(LoadedView {
+            ident: ident.clone(),
+            metadata,
+            etag: Some(obj.etag),
+            metadata_location: Some(path),
+        })
+    }
+
+    /// Atomically replace an existing view using `If-Match: <etag>`, appending
+    /// a new version while preserving version history.
+    pub fn replace_view(
+        &self,
+        ident: &TableIdent,
+        request: ReplaceViewRequest,
+    ) -> Result<LoadedView> {
+        validate_ident(ident)?;
+        let loaded = self.load_view(ident)?;
+        let current_etag = loaded.etag.as_deref().context("loaded view missing ETag")?;
+        let expected_etag = match request.expected_etag {
+            Some(expected) => {
+                ensure!(!expected.is_empty(), "expected ETag cannot be empty");
+                if current_etag != expected {
+                    return Err(CatalogError::CommitConflict {
+                        resource: ident.to_string(),
+                        detail: format!("expected etag {expected}"),
+                    }
+                    .into());
+                }
+                expected
+            }
+            None => current_etag.to_owned(),
+        };
+        let next = loaded.metadata.replace(
+            request.schema,
+            request.representations,
+            request.default_catalog,
+            request.default_namespace,
+            request.properties,
+            request.timestamp_ms,
+        )?;
+        next.validate_transition(&loaded.metadata)?;
+        let bytes = next.to_bytes()?;
+        let path = self.view_path(ident);
+        match self.store.put_if_match(&path, &expected_etag, &bytes) {
+            Ok(ConditionalWrite::Written { etag }) => Ok(LoadedView {
+                ident: ident.clone(),
+                metadata: next,
+                etag: Some(etag),
+                metadata_location: Some(path),
+            }),
+            Ok(ConditionalWrite::PreconditionFailed) => Err(CatalogError::CommitConflict {
+                resource: ident.to_string(),
+                detail: format!("expected etag {expected_etag}"),
+            }
+            .into()),
+            Err(err) => Err(err.context(DurabilityUncertain)),
+        }
+    }
+
+    /// Drop a view using conditional `If-Match` against the loaded ETag.
+    pub fn drop_view(&self, ident: &TableIdent) -> Result<()> {
+        validate_ident(ident)?;
+        let path = self.view_path(ident);
+        let obj = self
+            .store
+            .get_with_etag(&path)?
+            .ok_or_else(|| CatalogError::NotFound(ident.to_string()))?;
+        match self.store.delete_if_match(&path, &obj.etag) {
+            Ok(ConditionalWrite::Written { .. }) => Ok(()),
+            Ok(ConditionalWrite::PreconditionFailed) => Err(CatalogError::CommitConflict {
+                resource: ident.to_string(),
+                detail: format!("expected etag {}", obj.etag),
+            }
+            .into()),
+            Err(err) => Err(err.context(DurabilityUncertain)),
+        }
+    }
+
+    /// Drop a view only if its current ETag matches `expected_etag`.
+    pub fn drop_view_if_match(&self, ident: &TableIdent, expected_etag: &str) -> Result<()> {
+        validate_ident(ident)?;
+        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+        let path = self.view_path(ident);
+        let obj = self
+            .store
+            .get_with_etag(&path)?
+            .ok_or_else(|| CatalogError::NotFound(ident.to_string()))?;
+        if obj.etag != expected_etag {
+            return Err(CatalogError::CommitConflict {
+                resource: ident.to_string(),
+                detail: format!("expected etag {expected_etag}"),
+            }
+            .into());
+        }
+        match self.store.delete_if_match(&path, expected_etag) {
+            Ok(ConditionalWrite::Written { .. }) => Ok(()),
+            Ok(ConditionalWrite::PreconditionFailed) => Err(CatalogError::CommitConflict {
+                resource: ident.to_string(),
+                detail: format!("expected etag {expected_etag}"),
+            }
+            .into()),
+            Err(err) => Err(err.context(DurabilityUncertain)),
+        }
+    }
+
+    /// List all views directly under `namespace`.
+    pub fn list_views(&self, namespace: &Namespace) -> Result<Vec<TableIdent>> {
+        validate_namespace(namespace)?;
+        if !self.namespace_exists(namespace)? {
+            return Err(S3CasError::NamespaceNotFound(namespace.clone()).into());
+        }
+        let prefix = format!("{}/{}/", self.views_root(), namespace.encoded_path());
+        let mut views = BTreeSet::new();
+        for path in self.store.list_prefix(&prefix)? {
+            let Some(rest) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rest.contains('/') {
+                continue;
+            }
+            let Some(encoded_name) = rest.strip_suffix(".json") else {
+                continue;
+            };
+            let name = decode_segment(encoded_name, &path)?;
+            views.insert(TableIdent::new(namespace.clone(), name)?);
+        }
+        Ok(views.into_iter().collect())
     }
 
     /// Construct a single-table [`Catalog`] handle for `ident` at `location`.
@@ -813,6 +1175,7 @@ impl S3CasCatalog {
             ident,
             location,
             pointer_path,
+            write_origin: WriteOrigin::Adhoc,
         })
     }
 
@@ -860,6 +1223,10 @@ impl S3CasCatalog {
         format!("{}/{CATALOG_DIR}/tables", self.warehouse)
     }
 
+    fn views_root(&self) -> String {
+        format!("{}/{CATALOG_DIR}/views", self.warehouse)
+    }
+
     fn namespace_marker_path(&self, namespace: &Namespace) -> String {
         format!(
             "{}/{}/{NAMESPACE_MARKER}",
@@ -876,6 +1243,37 @@ impl S3CasCatalog {
             encode_segment(&ident.name)
         )
     }
+
+    fn view_path(&self, ident: &TableIdent) -> String {
+        format!(
+            "{}/{}/{}.json",
+            self.views_root(),
+            ident.namespace.encoded_path(),
+            encode_segment(&ident.name)
+        )
+    }
+}
+
+impl ViewCatalog for S3CasCatalog {
+    fn create_view(&self, ident: &TableIdent, request: CreateViewRequest) -> Result<LoadedView> {
+        S3CasCatalog::create_view(self, ident, request)
+    }
+
+    fn replace_view(&self, ident: &TableIdent, request: ReplaceViewRequest) -> Result<LoadedView> {
+        S3CasCatalog::replace_view(self, ident, request)
+    }
+
+    fn load_view(&self, ident: &TableIdent) -> Result<LoadedView> {
+        S3CasCatalog::load_view(self, ident)
+    }
+
+    fn drop_view(&self, ident: &TableIdent) -> Result<()> {
+        S3CasCatalog::drop_view(self, ident)
+    }
+
+    fn list_views(&self, namespace: &Namespace) -> Result<Vec<TableIdent>> {
+        S3CasCatalog::list_views(self, namespace)
+    }
 }
 
 /// Per-table adapter implementing [`ObjectIO`] and [`Catalog`] over an [`S3CasCatalog`].
@@ -885,9 +1283,22 @@ pub struct S3CasTableHandle {
     ident: TableIdent,
     location: String,
     pointer_path: String,
+    write_origin: WriteOrigin,
 }
 
 impl S3CasTableHandle {
+    /// Attach an explicit [`WriteOrigin`] used to enforce the
+    /// `goose.managed_by` ownership fence in [`Catalog::compare_and_swap`].
+    pub fn with_write_origin(mut self, origin: WriteOrigin) -> Self {
+        self.write_origin = origin;
+        self
+    }
+
+    /// Return the [`WriteOrigin`] enforced by this handle.
+    pub fn write_origin(&self) -> &WriteOrigin {
+        &self.write_origin
+    }
+
     /// Return the table identifier bound to this handle.
     pub fn ident(&self) -> &TableIdent {
         &self.ident
@@ -897,41 +1308,13 @@ impl S3CasTableHandle {
     pub fn catalog(&self) -> &S3CasCatalog {
         &self.catalog
     }
-}
 
-impl ObjectIO for S3CasTableHandle {
-    fn validate_object_path(&self, path: &str) -> Result<()> {
-        self.catalog.store.validate_object_path(path)
-    }
-
-    fn get(&self, path: &str) -> Result<Vec<u8>> {
-        self.catalog.store.get(path)
-    }
-
-    fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.catalog.store.put(path, bytes)
-    }
-}
-
-impl Catalog for S3CasTableHandle {
-    fn location(&self) -> &str {
-        &self.location
-    }
-
-    fn same_location(&self, other: &str) -> Result<bool> {
-        Ok(other.trim_end_matches('/') == self.location)
-    }
-
-    fn load(&self) -> Result<Option<(String, Vec<u8>)>> {
-        let Some(obj) = self.catalog.store.get_with_etag(&self.pointer_path)? else {
-            return Ok(None);
-        };
-        let pointer = parse_table_pointer(&self.pointer_path, &obj.bytes)?;
-        let raw_metadata = self.catalog.store.get(&pointer.metadata_location)?;
-        Ok(Some((obj.etag, raw_metadata)))
-    }
-
-    fn compare_and_swap(&self, expected: Option<&str>, metadata: &[u8]) -> Result<String> {
+    fn compare_and_swap_inner(
+        &self,
+        expected: Option<&str>,
+        metadata: &[u8],
+        origin: &WriteOrigin,
+    ) -> Result<String> {
         let next = TableMetadata::parse(metadata)?;
         let next_location = extract_table_location(&next)?;
         ensure!(self.same_location(&next_location)?, "wrong table location");
@@ -942,6 +1325,10 @@ impl Catalog for S3CasTableHandle {
                 if !self.catalog.namespace_exists(&self.ident.namespace)? {
                     return Err(S3CasError::NamespaceNotFound(self.ident.namespace.clone()).into());
                 }
+                if self.catalog.view_exists(&self.ident)? {
+                    return Err(CatalogError::AlreadyExists(self.ident.to_string()).into());
+                }
+                check_managed_table_write(&self.table_name(), &next, origin)?;
                 let metadata_location = self.catalog.stage_metadata(&self.location, 1, metadata)?;
                 let pointer = TablePointer {
                     format_version: POINTER_FORMAT_VERSION,
@@ -951,18 +1338,25 @@ impl Catalog for S3CasTableHandle {
                     previous_metadata_location: None,
                 };
                 let pointer_bytes = serde_json::to_vec(&pointer)?;
-                match self
+                let etag = match self
                     .catalog
                     .store
                     .put_if_not_exists(&self.pointer_path, &pointer_bytes)
                 {
-                    Ok(ConditionalWrite::Written { etag }) => Ok(etag),
+                    Ok(ConditionalWrite::Written { etag }) => etag,
                     Ok(ConditionalWrite::PreconditionFailed) => {
                         let _ = self.catalog.store.delete(&metadata_location);
-                        Err(Conflict.into())
+                        return Err(Conflict.into());
                     }
-                    Err(err) => Err(err.context(DurabilityUncertain)),
+                    Err(err) => return Err(err.context(DurabilityUncertain)),
+                };
+                // Linearize against a concurrent create_view on the same identifier.
+                if self.catalog.view_exists(&self.ident)? {
+                    let _ = self.catalog.store.delete(&self.pointer_path);
+                    let _ = self.catalog.store.delete(&metadata_location);
+                    return Err(CatalogError::AlreadyExists(self.ident.to_string()).into());
                 }
+                Ok(etag)
             }
             Some(expected_etag) => {
                 ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
@@ -975,6 +1369,10 @@ impl Catalog for S3CasTableHandle {
                     return Err(Conflict.into());
                 }
                 let prior_pointer = parse_table_pointer(&self.pointer_path, &current.bytes)?;
+                let prior_raw = self.catalog.store.get(&prior_pointer.metadata_location)?;
+                let prior_metadata = TableMetadata::parse(&prior_raw)?;
+                check_managed_table_write(&self.table_name(), &prior_metadata, origin)?;
+                check_managed_table_write(&self.table_name(), &next, origin)?;
                 ensure!(prior_pointer.table_uuid == next_uuid, "wrong table UUID");
                 let next_version = prior_pointer
                     .metadata_version
@@ -1008,6 +1406,60 @@ impl Catalog for S3CasTableHandle {
     }
 }
 
+impl ObjectIO for S3CasTableHandle {
+    fn validate_object_path(&self, path: &str) -> Result<()> {
+        self.catalog.store.validate_object_path(path)
+    }
+
+    fn get(&self, path: &str) -> Result<Vec<u8>> {
+        self.catalog.store.get(path)
+    }
+
+    fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.catalog.store.put(path, bytes)
+    }
+}
+
+impl Catalog for S3CasTableHandle {
+    fn location(&self) -> &str {
+        &self.location
+    }
+
+    fn table_name(&self) -> String {
+        self.ident.to_string()
+    }
+
+    fn same_location(&self, other: &str) -> Result<bool> {
+        Ok(other.trim_end_matches('/') == self.location)
+    }
+
+    fn load(&self) -> Result<Option<(String, Vec<u8>)>> {
+        let Some(obj) = self.catalog.store.get_with_etag(&self.pointer_path)? else {
+            return Ok(None);
+        };
+        let pointer = parse_table_pointer(&self.pointer_path, &obj.bytes)?;
+        let raw_metadata = self.catalog.store.get(&pointer.metadata_location)?;
+        Ok(Some((obj.etag, raw_metadata)))
+    }
+
+    fn default_write_origin(&self) -> WriteOrigin {
+        self.write_origin.clone()
+    }
+
+    fn compare_and_swap(&self, expected: Option<&str>, metadata: &[u8]) -> Result<String> {
+        self.compare_and_swap_inner(expected, metadata, &self.write_origin)
+    }
+
+    fn compare_and_swap_with_options(
+        &self,
+        expected: Option<&str>,
+        metadata: &[u8],
+        options: &CommitOptions,
+    ) -> Result<String> {
+        self.compare_and_swap_inner(expected, metadata, &options.write_origin)
+    }
+}
+
 fn normalize_warehouse(raw: &str) -> Result<String> {
     let trimmed = raw.trim_end_matches('/');
     ensure!(
@@ -1027,7 +1479,7 @@ fn validate_segment(kind: &str, segment: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_namespace(namespace: &Namespace) -> Result<()> {
+pub(crate) fn validate_namespace(namespace: &Namespace) -> Result<()> {
     if namespace.levels.is_empty() {
         return Err(S3CasError::InvalidIdentifier("namespace cannot be empty".into()).into());
     }
@@ -1037,16 +1489,16 @@ fn validate_namespace(namespace: &Namespace) -> Result<()> {
     Ok(())
 }
 
-fn validate_ident(ident: &TableIdent) -> Result<()> {
+pub(crate) fn validate_ident(ident: &TableIdent) -> Result<()> {
     validate_namespace(&ident.namespace)?;
     validate_segment("table name", &ident.name)
 }
 
-fn encode_segment(segment: &str) -> String {
+pub(crate) fn encode_segment(segment: &str) -> String {
     utf8_percent_encode(segment, SEGMENT_ENCODE_SET).to_string()
 }
 
-fn decode_segment(encoded: &str, path: &str) -> Result<String> {
+pub(crate) fn decode_segment(encoded: &str, path: &str) -> Result<String> {
     percent_decode_str(encoded)
         .decode_utf8()
         .map(|s| s.into_owned())

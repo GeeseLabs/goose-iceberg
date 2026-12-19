@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! Flat Iceberg schemas. Metadata retains unprojected JSON attributes.
+use std::collections::BTreeSet;
+
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
@@ -24,6 +26,74 @@ use time::Date;
 use time::OffsetDateTime;
 use time::format_description::well_known::Iso8601;
 use time::format_description::well_known::Rfc3339;
+
+fn default_struct_type() -> String {
+    "struct".to_owned()
+}
+
+/// An Apache Iceberg struct schema shared by tables and views.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct Schema {
+    #[serde(rename = "type", default = "default_struct_type")]
+    pub schema_type: String,
+    pub schema_id: i32,
+    pub fields: Vec<Field>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identifier_field_ids: Vec<i32>,
+}
+
+impl Schema {
+    /// Construct a new struct schema with the given schema ID and fields.
+    pub fn new(schema_id: i32, fields: Vec<Field>) -> Self {
+        Self {
+            schema_type: default_struct_type(),
+            schema_id,
+            fields,
+            identifier_field_ids: Vec::new(),
+        }
+    }
+
+    /// Return whether two schemas have identical structure, ignoring `schema_id`.
+    pub fn same_structure(&self, other: &Self) -> bool {
+        self.schema_type == other.schema_type
+            && self.fields == other.fields
+            && self.identifier_field_ids == other.identifier_field_ids
+    }
+
+    /// Validate Iceberg schema invariants: struct type, non-negative schema ID,
+    /// unique valid field IDs/names/types, and valid identifier field IDs.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.schema_type == "struct", "schema type must be struct");
+        ensure!(self.schema_id >= 0, "invalid schema ID {}", self.schema_id);
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for f in &self.fields {
+            ensure!(
+                f.id > 0
+                    && f.id < 2147483448
+                    && ids.insert(f.id)
+                    && !f.name.is_empty()
+                    && names.insert(&f.name),
+                "invalid field ID or name"
+            );
+            f.default_literal()?;
+            f.parse_default(&f.write_default)?;
+        }
+        let mut seen_ident = BTreeSet::new();
+        for &id in &self.identifier_field_ids {
+            ensure!(
+                id >= 0
+                    && seen_ident.insert(id)
+                    && self.fields.iter().any(|f| f.id == id
+                        && f.required
+                        && !matches!(f.ty.as_str(), "float" | "double")),
+                "invalid identifier field"
+            );
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
