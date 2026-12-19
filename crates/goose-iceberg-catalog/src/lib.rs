@@ -115,8 +115,22 @@ pub trait Catalog: ObjectIO {
         Ok(self.location() == other)
     }
     fn load(&self) -> Result<Option<(String, Vec<u8>)>>;
+    /// Default [`WriteOrigin`] used by [`commit`] and [`update`] when no
+    /// explicit [`CommitOptions`] are provided.
+    fn default_write_origin(&self) -> WriteOrigin {
+        WriteOrigin::Adhoc
+    }
     /// Low-level atomic publication. Use commit for Iceberg validation.
     fn compare_and_swap(&self, expected: Option<&str>, metadata: &[u8]) -> Result<String>;
+    /// Low-level atomic publication with explicit [`CommitOptions`].
+    fn compare_and_swap_with_options(
+        &self,
+        expected: Option<&str>,
+        metadata: &[u8],
+        _options: &CommitOptions,
+    ) -> Result<String> {
+        self.compare_and_swap(expected, metadata)
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitRequirement<'a> {
@@ -376,15 +390,17 @@ pub(crate) fn validate_transition(
 /// Validate retained allocations on all branches before CAS. The version read here
 /// is advisory. The adapter must repeat the version check under its write lock.
 ///
-/// Uses [`WriteOrigin::Adhoc`] by default so existing callers are automatically
-/// prevented from mutating `goose.managed_by` tables. Use [`commit_with_options`]
-/// to supply an authorized [`WriteOrigin`].
+/// Uses [`Catalog::default_write_origin`] (which defaults to [`WriteOrigin::Adhoc`])
+/// so existing callers are automatically prevented from mutating `goose.managed_by`
+/// tables unless the catalog handle carries an authorized origin. Use
+/// [`commit_with_options`] to supply an explicit [`WriteOrigin`].
 pub fn commit(
     catalog: &dyn Catalog,
     requirement: CommitRequirement<'_>,
     next: &TableMetadata,
 ) -> Result<CommitOutcome> {
-    commit_with_options(catalog, requirement, next, &CommitOptions::default())
+    let options = CommitOptions::new().with_write_origin(catalog.default_write_origin());
+    commit_with_options(catalog, requirement, next, &options)
 }
 
 /// Like [`commit`], with explicit [`CommitOptions`] (for example a managed
@@ -410,11 +426,13 @@ pub fn commit_with_options(
     let prior = loaded
         .map(|(_, bytes)| TableMetadata::parse(&bytes))
         .transpose()?;
+    let table_name = catalog.table_name();
     if let Some(prior_meta) = prior.as_ref() {
-        check_managed_table_write(&catalog.table_name(), prior_meta, &options.write_origin)?;
+        check_managed_table_write(&table_name, prior_meta, &options.write_origin)?;
     }
+    check_managed_table_write(&table_name, next, &options.write_origin)?;
     validate_transition(catalog, prior.as_ref(), next)?;
-    match catalog.compare_and_swap(expected, &next.to_bytes()?) {
+    match catalog.compare_and_swap_with_options(expected, &next.to_bytes()?, options) {
         Ok(version) => Ok(CommitOutcome::Published(version)),
         Err(e) if e.is::<Conflict>() => Ok(CommitOutcome::Conflict),
         Err(e) => Err(e),
@@ -424,14 +442,15 @@ pub fn commit_with_options(
 /// Rebuild on a definitive conflict only. An uncertain publication must be
 /// reconciled by reloading the catalog and inspecting the intended snapshot.
 ///
-/// Uses [`WriteOrigin::Adhoc`] by default; use [`update_with_options`] for
-/// managed writes or operator overrides.
+/// Uses [`Catalog::default_write_origin`] (which defaults to [`WriteOrigin::Adhoc`]);
+/// use [`update_with_options`] to supply an explicit [`WriteOrigin`].
 pub fn update(
     catalog: &dyn Catalog,
     retries: usize,
     build: impl FnMut(Option<&TableMetadata>) -> Result<TableMetadata>,
 ) -> Result<CommitOutcome> {
-    update_with_options(catalog, retries, &CommitOptions::default(), build)
+    let options = CommitOptions::new().with_write_origin(catalog.default_write_origin());
+    update_with_options(catalog, retries, &options, build)
 }
 
 /// Like [`update`], enforcing the ownership fence using `options.write_origin`.

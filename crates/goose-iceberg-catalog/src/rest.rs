@@ -228,6 +228,7 @@ impl RestCatalog {
             let ns = Namespace::new(item.namespace)?;
             views.push(TableIdent::new(ns, item.name)?);
         }
+        views.sort();
         Ok(views)
     }
 
@@ -327,6 +328,7 @@ impl RestCatalog {
         )?;
         next.validate_transition(&loaded.metadata)?;
 
+        const LAST_ADDED_ID: i32 = -1;
         let requirements = vec![json!({
             "type": "assert-view-uuid",
             "uuid": loaded.metadata.view_uuid,
@@ -338,22 +340,27 @@ impl RestCatalog {
             .iter()
             .map(|s| s.schema_id)
             .collect();
+        let mut added_schema_id = None;
         for schema in &next.schemas {
             if !prior_schema_ids.contains(&schema.schema_id) {
+                added_schema_id = Some(schema.schema_id);
                 updates.push(json!({
                     "action": "add-schema",
                     "schema": schema,
                 }));
             }
         }
-        let new_version = next.current_version()?;
+        let mut new_version = next.current_version()?.clone();
+        if added_schema_id == Some(new_version.schema_id) {
+            new_version.schema_id = LAST_ADDED_ID;
+        }
         updates.push(json!({
             "action": "add-view-version",
             "view-version": new_version,
         }));
         updates.push(json!({
             "action": "set-current-view-version",
-            "view-version-id": new_version.version_id,
+            "view-version-id": LAST_ADDED_ID,
         }));
 
         let mut set_props = BTreeMap::new();

@@ -174,6 +174,36 @@ fn standard_iceberg_view_v1_fixture_deserializes_natively() -> Result<()> {
         parsed.sql_for_dialect("spark"),
         Some("SELECT COUNT(1), CAST(event_ts AS DATE) FROM events GROUP BY 2")
     );
+
+    // Replacing a view whose existing schema-id is 1 with a structurally new
+    // schema carrying caller schema-id 0 must always allocate max(schema-id)+1 = 2,
+    // never keep the caller's arbitrary 0.
+    let evolved = Schema::new(
+        0,
+        vec![
+            Field::new(1, "event_count", "long", false),
+            Field::new(2, "event_date", "date", false),
+            Field::new(3, "region", "string", false),
+        ],
+    );
+    let replaced = parsed.replace(
+        evolved,
+        vec![ViewRepresentation::goose_sql(
+            "SELECT COUNT(1) AS event_count, CAST(event_ts AS DATE) AS event_date, region FROM events GROUP BY 2, 3",
+        )],
+        None,
+        vec!["default".into()],
+        None,
+        1_700_000_000_000,
+    )?;
+    replaced.validate_transition(&parsed)?;
+    assert_eq!(replaced.current_version_id, 2);
+    assert_eq!(replaced.current_schema_id()?, 2);
+    assert_eq!(replaced.current_version()?.schema_id, 2);
+    assert_eq!(replaced.schemas.len(), 2);
+    assert!(replaced.schema_by_id(1).is_some());
+    assert!(replaced.schema_by_id(2).is_some());
+    assert!(replaced.schema_by_id(0).is_none());
     Ok(())
 }
 

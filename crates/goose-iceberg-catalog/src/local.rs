@@ -237,16 +237,23 @@ impl LocalCatalog {
             return Ok(true);
         }
 
+        let raw_safe = ident
+            .namespace
+            .levels()
+            .iter()
+            .all(|level| is_safe_raw_component(level))
+            && is_safe_raw_component(&ident.name);
+        if !raw_safe {
+            return Ok(false);
+        }
+
         let mut raw_dir = self.root.clone();
         for level in ident.namespace.levels() {
             raw_dir.push(level);
         }
         raw_dir.push(&ident.name);
         let raw_meta = raw_dir.join("metadata");
-        if raw_meta != encoded_meta && Self::has_published_table_metadata(&raw_meta)? {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(raw_meta != encoded_meta && Self::has_published_table_metadata(&raw_meta)?)
     }
 
     fn has_published_table_metadata(metadata_dir: &Path) -> Result<bool> {
@@ -266,7 +273,8 @@ impl LocalCatalog {
         Ok(false)
     }
 
-    fn colliding_view_in_warehouse(&self) -> Result<Option<String>> {
+    fn lock_and_check_colliding_view_in_warehouse(&self) -> Result<Vec<File>> {
+        let mut locks = Vec::new();
         for ancestor in self.root.ancestors().skip(1) {
             let views_root = ancestor.join("_catalog").join("views");
             if !views_root.is_dir() {
@@ -285,6 +293,13 @@ impl LocalCatalog {
             if parts.len() < 2 {
                 continue;
             }
+            let lock = File::options()
+                .create(true)
+                .append(true)
+                .open(views_root.join(".view.lock"))?;
+            lock.lock()?;
+            locks.push(lock);
+
             let (ns_parts, name_part) = (&parts[..parts.len() - 1], &parts[parts.len() - 1]);
 
             let mut as_encoded = views_root.clone();
@@ -298,7 +313,12 @@ impl LocalCatalog {
                     .map(|p| decode_segment(p, &as_encoded.to_string_lossy()))
                     .collect::<Result<_>>()?;
                 let decoded_name = decode_segment(name_part, &as_encoded.to_string_lossy())?;
-                return Ok(Some(format!("{}.{}", decoded_ns.join("."), decoded_name)));
+                return Err(CatalogError::AlreadyExists(format!(
+                    "{}.{}",
+                    decoded_ns.join("."),
+                    decoded_name
+                ))
+                .into());
             }
 
             let mut re_encoded = views_root;
@@ -307,10 +327,15 @@ impl LocalCatalog {
             }
             re_encoded.push(format!("{}.json", encode_segment(name_part)));
             if re_encoded != as_encoded && re_encoded.try_exists()? {
-                return Ok(Some(format!("{}.{}", ns_parts.join("."), name_part)));
+                return Err(CatalogError::AlreadyExists(format!(
+                    "{}.{}",
+                    ns_parts.join("."),
+                    name_part
+                ))
+                .into());
             }
         }
-        Ok(None)
+        Ok(locks)
     }
 
     /// Open a table-scoped [`LocalCatalog`] for `ident` under this warehouse root.
@@ -504,6 +529,15 @@ impl LocalCatalog {
     }
 }
 
+fn is_safe_raw_component(segment: &str) -> bool {
+    if segment.is_empty() || segment.contains(['/', '\\']) || matches!(segment, "." | "..") {
+        return false;
+    }
+    let mut components = Path::new(segment).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
 fn local_view_etag(version_id: i64, bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &byte in bytes {
@@ -574,11 +608,11 @@ impl Catalog for LocalCatalog {
         Ok(Some((v.to_string(), fs::read(path)?)))
     }
     fn compare_and_swap(&self, expected: Option<&str>, metadata: &[u8]) -> Result<String> {
-        if expected.is_none()
-            && let Some(view_name) = self.colliding_view_in_warehouse()?
-        {
-            return Err(CatalogError::AlreadyExists(view_name).into());
-        }
+        let _view_locks = if expected.is_none() {
+            self.lock_and_check_colliding_view_in_warehouse()?
+        } else {
+            Vec::new()
+        };
         let dir = self.metadata();
         self.ensure_dir(&dir)?;
         let lock = File::options()

@@ -363,8 +363,9 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
 
     let ns = Namespace::new(["analytics", "prod"])?;
     let ident = TableIdent::new(ns.clone(), "daily_agg")?;
+    let alpha_ident = TableIdent::new(ns.clone(), "alpha_view")?;
     let schema_v1 = Schema::new(
-        0,
+        1,
         vec![
             Field::new(1, "day", "date", false),
             Field::new(2, "cnt", "long", false),
@@ -400,17 +401,33 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
         Some(BTreeMap::from([("tier".into(), "gold".into())])),
         1_700_000_005_000,
     )?;
+    assert_eq!(view_v2.current_schema_id()?, 2);
+    let view_v3 = view_v2.replace(
+        schema_v2.clone(),
+        vec![ViewRepresentation::goose_sql(
+            "SELECT day, COUNT(*) AS cnt, region FROM events WHERE cnt > 0 GROUP BY 1, 3",
+        )],
+        Some("prod".into()),
+        vec!["analytics".into(), "prod".into()],
+        None,
+        1_700_000_006_000,
+    )?;
+    assert_eq!(view_v3.current_schema_id()?, 2);
 
     let store = Arc::new(Store::default());
     let v1_loc = format!("{ROOT}/analytics/prod/daily_agg/metadata/00001.metadata.json");
     let v2_loc = format!("{ROOT}/analytics/prod/daily_agg/metadata/00002.metadata.json");
+    let v3_loc = format!("{ROOT}/analytics/prod/daily_agg/metadata/00003.metadata.json");
     store.put(&v1_loc, &view_v1.to_bytes()?)?;
 
     let server = Server::start(vec![
-        // 1. list_views
+        // 1. list_views returns unsorted identifiers; client must sort them.
         (
             200,
-            json!({"identifiers": [{"namespace": ["analytics", "prod"], "name": "daily_agg"}]}),
+            json!({"identifiers": [
+                {"namespace": ["analytics", "prod"], "name": "daily_agg"},
+                {"namespace": ["analytics", "prod"], "name": "alpha_view"}
+            ]}),
         ),
         // 2. create_view success
         (
@@ -421,7 +438,7 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
         (409, json!({"error": {"message": "already exists"}})),
         // 4. load_view fallback via metadata-location (metadata omitted)
         (200, json!({"metadata-location": v1_loc})),
-        // 5. replace_view: initial GET + POST commit
+        // 5. replace_view with new schema: initial GET + POST commit
         (
             200,
             json!({"metadata-location": v1_loc, "metadata": view_v1}),
@@ -430,17 +447,26 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
             200,
             json!({"metadata-location": v2_loc, "metadata": view_v2}),
         ),
-        // 6. replace_view concurrent conflict: GET + 409 POST
+        // 6. replace_view reusing existing schema: GET + POST commit
         (
             200,
             json!({"metadata-location": v2_loc, "metadata": view_v2}),
         ),
+        (
+            200,
+            json!({"metadata-location": v3_loc, "metadata": view_v3}),
+        ),
+        // 7. replace_view concurrent conflict: GET + 409 POST
+        (
+            200,
+            json!({"metadata-location": v3_loc, "metadata": view_v3}),
+        ),
         (409, json!({"error": {"message": "conflict"}})),
-        // 7. drop_view success (204)
+        // 8. drop_view success (204)
         (204, json!({})),
-        // 8. drop_view missing -> 404 NotFound
+        // 9. drop_view missing -> 404 NotFound
         (404, json!({})),
-        // 9. load_view missing -> 404 NotFound
+        // 10. load_view missing -> 404 NotFound
         (404, json!({})),
     ])?;
 
@@ -458,7 +484,7 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
     let view_url = format!("{views_base}/daily_agg");
 
     let view_cat: &dyn ViewCatalog = &catalog;
-    assert_eq!(view_cat.list_views(&ns)?, vec![ident.clone()]);
+    assert_eq!(view_cat.list_views(&ns)?, vec![alpha_ident, ident.clone()]);
     let r = server.next();
     assert_eq!(r.line, format!("GET {views_base} HTTP/1.1"));
     assert_eq!(r.headers["authorization"], "Bearer secret");
@@ -518,9 +544,8 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
         post.body["requirements"],
         json!([{"type": "assert-view-uuid", "uuid": view_v1.view_uuid}])
     );
-    let actions: Vec<&str> = post.body["updates"]
-        .as_array()
-        .unwrap()
+    let updates = post.body["updates"].as_array().unwrap();
+    let actions: Vec<&str> = updates
         .iter()
         .map(|u| u["action"].as_str().unwrap())
         .collect();
@@ -534,6 +559,42 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
             "remove-properties",
         ]
     );
+    assert_eq!(updates[0]["schema"]["schema-id"], 2);
+    assert_eq!(updates[1]["view-version"]["schema-id"], -1);
+    assert_eq!(updates[1]["view-version"]["version-id"], 2);
+    assert_eq!(updates[2]["view-version-id"], -1);
+
+    // Replacing with a structurally identical schema omits add-schema, keeps the
+    // existing schema-id (2) on add-view-version, and still uses -1 for
+    // set-current-view-version.
+    let replaced_same_schema = view_cat.replace_view(
+        &ident,
+        ReplaceViewRequest::new(
+            schema_v2.clone(),
+            vec![ViewRepresentation::goose_sql(
+                "SELECT day, COUNT(*) AS cnt, region FROM events WHERE cnt > 0 GROUP BY 1, 3",
+            )],
+            vec!["analytics".into(), "prod".into()],
+            1_700_000_006_000,
+        )
+        .with_default_catalog("prod"),
+    )?;
+    assert_eq!(replaced_same_schema.metadata, view_v3);
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    let post_same = server.next();
+    assert_eq!(post_same.line, format!("POST {view_url} HTTP/1.1"));
+    let same_updates = post_same.body["updates"].as_array().unwrap();
+    let same_actions: Vec<&str> = same_updates
+        .iter()
+        .map(|u| u["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        same_actions,
+        vec!["add-view-version", "set-current-view-version"]
+    );
+    assert_eq!(same_updates[0]["view-version"]["schema-id"], 2);
+    assert_eq!(same_updates[0]["view-version"]["version-id"], 3);
+    assert_eq!(same_updates[1]["view-version-id"], -1);
 
     let conflict_err = view_cat
         .replace_view(
@@ -542,7 +603,7 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
                 schema_v2,
                 vec![ViewRepresentation::goose_sql("SELECT 1")],
                 vec!["analytics".into(), "prod".into()],
-                1_700_000_006_000,
+                1_700_000_007_000,
             ),
         )
         .unwrap_err();
@@ -569,6 +630,73 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
         Some(&CatalogError::NotFound(ident.to_string()))
     );
     assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    Ok(())
+}
+
+#[cfg(feature = "rest")]
+#[test]
+fn rest_commit_create_enforces_managed_by_fence() -> Result<()> {
+    use goose_iceberg_catalog::CatalogError;
+    use goose_iceberg_catalog::CommitOptions;
+    use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
+    use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
+    use goose_iceberg_catalog::RestCatalog;
+    use goose_iceberg_catalog::WriteOrigin;
+    use goose_iceberg_catalog::commit_with_options;
+
+    let mut raw = table("long")?.json().clone();
+    raw["properties"][MANAGED_BY_PROPERTY] = json!(MANAGED_BY_POSTBERG);
+    let managed = TableMetadata::validate(raw)?;
+
+    let server = Server::start(vec![
+        // 1. Adhoc create load() -> 404 (rejected before any POST)
+        (404, json!({})),
+        // 2. Owner create: load() 404 + stage POST + commit POST
+        (404, json!({})),
+        (200, json!({"metadata": managed.json()})),
+        (200, json!({"metadata-location": "v1"})),
+    ])?;
+    let catalog = RestCatalog::new(
+        &server.endpoint,
+        "",
+        &["ns"],
+        "managed_tbl",
+        ROOT,
+        Arc::new(Store::default()),
+    )?;
+
+    let err = commit(&catalog, CommitRequirement::Create, &managed).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: "ns.managed_tbl".to_owned(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+    assert_eq!(
+        server.next().line,
+        "GET /v1/namespaces/ns/tables/managed_tbl HTTP/1.1"
+    );
+
+    assert_eq!(
+        commit_with_options(
+            &catalog,
+            CommitRequirement::Create,
+            &managed,
+            &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG)),
+        )?,
+        CommitOutcome::Published("v1".into())
+    );
+    assert_eq!(
+        server.next().line,
+        "GET /v1/namespaces/ns/tables/managed_tbl HTTP/1.1"
+    );
+    assert_eq!(server.next().line, "POST /v1/namespaces/ns/tables HTTP/1.1");
+    assert_eq!(
+        server.next().line,
+        "POST /v1/namespaces/ns/tables/managed_tbl HTTP/1.1"
+    );
     Ok(())
 }
 

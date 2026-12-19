@@ -153,9 +153,8 @@ impl ViewMetadata {
     /// preserving all prior versions, version log entries, and historical schemas.
     ///
     /// If `schema` matches an existing schema structurally, that schema ID is
-    /// reused; otherwise a new schema entry is appended (allocating
-    /// `max(schema_id) + 1` when `schema.schema_id` is already occupied by a
-    /// different schema).
+    /// reused; otherwise a new schema entry is appended with schema ID
+    /// `max(existing schema IDs) + 1`.
     pub fn replace(
         &self,
         mut schema: Schema,
@@ -182,20 +181,18 @@ impl ViewMetadata {
             if let Some(existing) = next.schemas.iter().find(|s| s.same_structure(&schema)) {
                 existing.schema_id
             } else {
-                if next.schemas.iter().any(|s| s.schema_id == schema.schema_id) {
-                    let next_schema_id = next
-                        .schemas
-                        .iter()
-                        .map(|s| s.schema_id)
-                        .max()
-                        .unwrap_or(-1)
-                        .checked_add(1)
-                        .context("view schema-id overflow")?;
-                    schema.schema_id = next_schema_id;
-                }
-                let assigned = schema.schema_id;
+                let next_schema_id = next
+                    .schemas
+                    .iter()
+                    .map(|s| s.schema_id)
+                    .chain(next.versions.iter().map(|v| v.schema_id))
+                    .max()
+                    .unwrap_or(-1)
+                    .checked_add(1)
+                    .context("view schema-id overflow")?;
+                schema.schema_id = next_schema_id;
                 next.schemas.push(schema);
-                assigned
+                next_schema_id
             };
 
         next.versions.push(ViewVersion {

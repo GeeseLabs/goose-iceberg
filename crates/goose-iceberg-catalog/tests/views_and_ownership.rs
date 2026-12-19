@@ -373,7 +373,7 @@ mod local_tests {
         let dir = tempfile::tempdir()?;
         let catalog = LocalCatalog::new(dir.path())?;
 
-        // Provision a Postberg-managed table.
+        // Provisioning a Postberg-managed table via Adhoc create is rejected.
         let mut raw = TableMetadata::new(
             3,
             "33333333-3333-4333-8333-333333333333",
@@ -385,8 +385,22 @@ mod local_tests {
         .clone();
         raw["properties"][MANAGED_BY_PROPERTY] = json!(MANAGED_BY_POSTBERG);
         let initial = TableMetadata::validate(raw)?;
+        let adhoc_create_err = commit(&catalog, CommitRequirement::Create, &initial).unwrap_err();
+        assert!(matches!(
+            adhoc_create_err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict { managed_by, writer, .. })
+                if managed_by == MANAGED_BY_POSTBERG && writer == "adhoc"
+        ));
+        assert!(catalog.load()?.is_none());
+
+        // Owning manager (postberg) succeeds in creating the managed table.
         assert_eq!(
-            commit(&catalog, CommitRequirement::Create, &initial)?,
+            commit_with_options(
+                &catalog,
+                CommitRequirement::Create,
+                &initial,
+                &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG)),
+            )?,
             CommitOutcome::Published("1".into())
         );
 
@@ -457,6 +471,109 @@ mod local_tests {
             |prior| stage_snapshot(&catalog, prior.unwrap(), 3, "replace"),
         )?;
         assert_eq!(outcome, CommitOutcome::Published("3".into()));
+
+        // Owning manager (postberg) can relinquish ownership by removing goose.managed_by;
+        // once unmanaged, Adhoc commits succeed again, while Adhoc cannot re-stamp
+        // goose.managed_by onto an unmanaged table.
+        let (_, v3_bytes) = catalog.load()?.unwrap();
+        let v3_meta = TableMetadata::parse(&v3_bytes)?;
+        let mut relinquished = v3_meta.json().clone();
+        relinquished["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove(MANAGED_BY_PROPERTY);
+        let relinquished_v4 = TableMetadata::validate(relinquished)?;
+        assert_eq!(
+            commit_with_options(
+                &catalog,
+                CommitRequirement::Version("3"),
+                &relinquished_v4,
+                &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG)),
+            )?,
+            CommitOutcome::Published("4".into())
+        );
+
+        // Adhoc cannot stamp goose.managed_by onto the now-unmanaged table.
+        let mut stamped = relinquished_v4.json().clone();
+        stamped["properties"][MANAGED_BY_PROPERTY] = json!(MANAGED_BY_POSTBERG);
+        let stamped_v5 = TableMetadata::validate(stamped)?;
+        let stamp_err = commit(&catalog, CommitRequirement::Version("4"), &stamped_v5).unwrap_err();
+        assert!(matches!(
+            stamp_err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict { managed_by, writer, .. })
+                if managed_by == MANAGED_BY_POSTBERG && writer == "adhoc"
+        ));
+
+        // Mismatched manager cannot stamp another owner onto an unmanaged table.
+        let wrong_stamp_err = commit_with_options(
+            &catalog,
+            CommitRequirement::Version("4"),
+            &stamped_v5,
+            &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_GOOSEFLOW)),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            wrong_stamp_err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict { managed_by, writer, .. })
+                if managed_by == MANAGED_BY_POSTBERG && writer == MANAGED_BY_GOOSEFLOW
+        ));
+
+        // Adhoc can commit unmanaged updates normally, and postberg can re-claim it.
+        let adhoc_v5 = stage_snapshot(&catalog, &relinquished_v4, 4, "append")?;
+        assert_eq!(
+            commit(&catalog, CommitRequirement::Version("4"), &adhoc_v5)?,
+            CommitOutcome::Published("5".into())
+        );
+        let mut reclaimed = adhoc_v5.json().clone();
+        reclaimed["properties"][MANAGED_BY_PROPERTY] = json!(MANAGED_BY_POSTBERG);
+        let reclaimed_v6 = TableMetadata::validate(reclaimed)?;
+        assert_eq!(
+            commit_with_options(
+                &catalog,
+                CommitRequirement::Version("5"),
+                &reclaimed_v6,
+                &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG)),
+            )?,
+            CommitOutcome::Published("6".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_view_create_does_not_traverse_outside_warehouse_on_special_identifiers() -> Result<()>
+    {
+        let outer = tempfile::tempdir()?;
+        let outside_table_dir = outer.path().join("outside_table");
+        let outside_cat = LocalCatalog::new(&outside_table_dir)?;
+        let outside_meta = TableMetadata::new(
+            3,
+            "44444444-4444-4444-8444-444444444444",
+            outside_cat.location(),
+            10,
+            &[Field::new(1, "id", "long", true)],
+        )?;
+        assert_eq!(
+            commit(&outside_cat, CommitRequirement::Create, &outside_meta)?,
+            CommitOutcome::Published("1".into())
+        );
+
+        let warehouse_dir = outer.path().join("warehouse");
+        let warehouse = LocalCatalog::new(&warehouse_dir)?;
+        let traversal_ns = Namespace::new([".."])?;
+        let traversal_id = TableIdent::new(traversal_ns, "outside_table")?;
+
+        // Must NOT treat `outer/outside_table` as a colliding table in `warehouse`.
+        let created = warehouse.create_view(
+            &traversal_id,
+            CreateViewRequest::new(
+                sample_schema(0),
+                vec![ViewRepresentation::goose_sql("SELECT 1 AS id, 'x' AS name")],
+                vec!["..".into()],
+                1_700_000_000_000,
+            ),
+        )?;
+        assert_eq!(created.metadata.current_version_id, 1);
+        assert!(warehouse.view_exists(&traversal_id)?);
         Ok(())
     }
 }
