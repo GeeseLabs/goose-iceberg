@@ -68,6 +68,8 @@ impl WriteOrigin {
 pub enum CatalogError {
     /// Target table or view already exists in the namespace.
     AlreadyExists(String),
+    /// Both table and view pointers exist for this name.
+    AmbiguousIdentifier(String),
     /// Target table, view, or namespace was not found.
     NotFound(String),
     /// Optimistic concurrency check failed due to a concurrent catalog update.
@@ -83,6 +85,10 @@ pub enum CatalogError {
 impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AmbiguousIdentifier(name) => write!(
+                f,
+                "catalog object '{name}' exists as both a table and a view"
+            ),
             Self::AlreadyExists(resource) => write!(f, "catalog object already exists: {resource}"),
             Self::NotFound(resource) => write!(f, "catalog object not found: {resource}"),
             Self::CommitConflict { resource, detail } => {

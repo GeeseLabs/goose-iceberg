@@ -352,6 +352,16 @@ impl LocalCatalog {
         duckdb_location(text)
     }
 
+    /// Probe both object types and report conflicting pointers without choosing a winner.
+    pub fn resolve_object(&self, ident: &TableIdent) -> Result<Option<crate::CatalogObjectKind>> {
+        validate_ident(ident)?;
+        crate::CatalogObjectKind::resolve(
+            ident,
+            self.table_exists_for_ident(ident)?,
+            self.view_exists(ident)?,
+        )
+    }
+
     /// Return whether a view exists at `ident` under `<warehouse>/_catalog/views/`.
     pub fn view_exists(&self, ident: &TableIdent) -> Result<bool> {
         validate_ident(ident)?;
@@ -443,6 +453,16 @@ impl LocalCatalog {
         ident: &TableIdent,
         request: ReplaceViewRequest,
     ) -> Result<LoadedView> {
+        self.replace_view_with_origin(ident, request, &crate::WriteOrigin::Adhoc)
+    }
+
+    /// Check the current owner's write policy before replacing a view.
+    pub fn replace_view_with_origin(
+        &self,
+        ident: &TableIdent,
+        request: ReplaceViewRequest,
+        origin: &crate::WriteOrigin,
+    ) -> Result<LoadedView> {
         validate_ident(ident)?;
         let _lock = self.lock_views()?;
         let path = self.view_file_path(ident);
@@ -454,6 +474,7 @@ impl LocalCatalog {
             Err(e) => return Err(e.into()),
         };
         let prior = ViewMetadata::parse(&prior_bytes)?;
+        crate::check_managed_write(&ident.to_string(), &prior.properties, origin)?;
         let current_etag = local_view_etag(prior.current_version_id, &prior_bytes);
         if let Some(expected) = request.expected_etag.as_deref() {
             ensure!(!expected.is_empty(), "expected ETag cannot be empty");
@@ -489,8 +510,43 @@ impl LocalCatalog {
 
     /// Drop a local view file atomically under the view lock.
     pub fn drop_view(&self, ident: &TableIdent) -> Result<()> {
+        self.drop_view_with_origin(ident, &crate::WriteOrigin::Adhoc)
+    }
+
+    /// Drop a view after checking the current owner's write policy.
+    pub fn drop_view_with_origin(
+        &self,
+        ident: &TableIdent,
+        origin: &crate::WriteOrigin,
+    ) -> Result<()> {
+        self.drop_view_checked(ident, None, origin)
+    }
+
+    /// Check the expected view version before dropping as an ad-hoc writer.
+    pub fn drop_view_if_match(&self, ident: &TableIdent, expected_etag: &str) -> Result<()> {
+        self.drop_view_if_match_with_origin(ident, expected_etag, &crate::WriteOrigin::Adhoc)
+    }
+
+    /// Check both ownership and the expected view version before deletion.
+    pub fn drop_view_if_match_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        origin: &crate::WriteOrigin,
+    ) -> Result<()> {
+        self.drop_view_checked(ident, Some(expected_etag), origin)
+    }
+
+    fn drop_view_checked(
+        &self,
+        ident: &TableIdent,
+        expected: Option<&str>,
+        origin: &crate::WriteOrigin,
+    ) -> Result<()> {
         validate_ident(ident)?;
         let _lock = self.lock_views()?;
+        let loaded = self.load_view(ident)?;
+        loaded.check_drop(origin, expected)?;
         let path = self.view_file_path(ident);
         match fs::remove_file(&path) {
             Ok(()) => {}

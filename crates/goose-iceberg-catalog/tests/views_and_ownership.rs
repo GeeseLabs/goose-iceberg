@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "local")]
+#[macro_use]
+#[path = "common/view_fence.rs"]
+mod view_fence;
+
 use std::collections::BTreeMap;
 
 use anyhow::Result;
@@ -223,6 +228,28 @@ mod local_tests {
             &manifest::encode_list(&snap, &list, [4; 16])?,
         )?;
         prior.with_snapshot(&snap)
+    }
+
+    #[test]
+    fn managed_view_writes_and_ambiguous_pointers() -> Result<()> {
+        use goose_iceberg_catalog::CatalogObjectKind;
+        let dir = tempfile::tempdir()?;
+        let catalog = LocalCatalog::new(dir.path())?;
+        let id = TableIdent::new(Namespace::single("analytics")?, "daily")?;
+        check_view_fence!(catalog, id, sample_schema(0));
+        let pointers = dir.path().join("_catalog/tables/analytics");
+        std::fs::create_dir_all(&pointers)?;
+        std::fs::write(pointers.join("daily.json"), b"{}")?;
+        assert_eq!(
+            catalog
+                .resolve_object(&id)
+                .unwrap_err()
+                .downcast_ref::<CatalogError>(),
+            Some(&CatalogError::AmbiguousIdentifier(id.to_string()))
+        );
+        catalog.drop_view_with_origin(&id, &WriteOrigin::Override)?;
+        assert_eq!(catalog.resolve_object(&id)?, Some(CatalogObjectKind::Table));
+        Ok(())
     }
 
     #[test]

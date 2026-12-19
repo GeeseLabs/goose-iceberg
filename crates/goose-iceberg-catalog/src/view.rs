@@ -159,3 +159,44 @@ pub trait ViewCatalog: Send + Sync {
     /// List all views directly under `namespace`, sorted by identifier.
     fn list_views(&self, namespace: &Namespace) -> Result<Vec<TableIdent>>;
 }
+
+/// Object selected by a catalog lookup. REST catalogs defer resolution to the server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CatalogObjectKind {
+    /// Physical table.
+    Table,
+    /// Logical view.
+    View,
+}
+
+impl CatalogObjectKind {
+    pub(crate) fn resolve(ident: &TableIdent, table: bool, view: bool) -> Result<Option<Self>> {
+        match (table, view) {
+            (true, true) => Err(crate::CatalogError::AmbiguousIdentifier(ident.to_string()).into()),
+            (true, false) => Ok(Some(Self::Table)),
+            (false, true) => Ok(Some(Self::View)),
+            (false, false) => Ok(None),
+        }
+    }
+}
+
+impl LoadedView {
+    pub(crate) fn check_drop(
+        &self,
+        origin: &crate::WriteOrigin,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        crate::check_managed_write(&self.ident.to_string(), &self.metadata.properties, origin)?;
+        if let Some(tag) = expected {
+            anyhow::ensure!(!tag.is_empty(), "expected ETag cannot be empty");
+            if self.etag.as_deref() != Some(tag) {
+                return Err(crate::CatalogError::CommitConflict {
+                    resource: self.ident.to_string(),
+                    detail: format!("expected etag {tag}"),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+}

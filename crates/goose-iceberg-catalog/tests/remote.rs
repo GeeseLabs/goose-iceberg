@@ -420,6 +420,15 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
     let v3_loc = format!("{ROOT}/analytics/prod/daily_agg/metadata/00003.metadata.json");
     store.put(&v1_loc, &view_v1.to_bytes()?)?;
 
+    use goose_iceberg_catalog::WriteOrigin;
+    let mut managed = view_v2.clone();
+    managed
+        .properties
+        .insert("goose.managed_by".into(), "pipeline".into());
+    let mut updated = view_v3.clone();
+    updated.properties = managed.properties.clone();
+    let current = json!({"metadata-location":v2_loc,"metadata":managed});
+    let latest = json!({"metadata-location":v3_loc,"metadata":updated});
     let server = Server::start(vec![
         // 1. list_views returns unsorted identifiers; client must sort them.
         (
@@ -463,11 +472,22 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
         ),
         (409, json!({"error": {"message": "conflict"}})),
         // 8. drop_view success (204)
+        (200, json!({"metadata-location":v3_loc,"metadata":view_v3})),
         (204, json!({})),
         // 9. drop_view missing -> 404 NotFound
+        (200, json!({"metadata-location":v3_loc,"metadata":view_v3})),
         (404, json!({})),
         // 10. load_view missing -> 404 NotFound
         (404, json!({})),
+        // Ownership denials, authorized replacement, stale deletion, authorized deletion.
+        (200, current.clone()),
+        (200, current.clone()),
+        (200, current.clone()),
+        (200, current),
+        (200, latest.clone()),
+        (200, latest.clone()),
+        (200, latest),
+        (204, json!({})),
     ])?;
 
     let catalog = RestCatalog::new(
@@ -600,7 +620,7 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
         .replace_view(
             &ident,
             ReplaceViewRequest::new(
-                schema_v2,
+                schema_v2.clone(),
                 vec![ViewRepresentation::goose_sql("SELECT 1")],
                 vec!["analytics".into(), "prod".into()],
                 1_700_000_007_000,
@@ -615,6 +635,7 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
     assert_eq!(server.next().line, format!("POST {view_url} HTTP/1.1"));
 
     view_cat.drop_view(&ident)?;
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
     assert_eq!(server.next().line, format!("DELETE {view_url} HTTP/1.1"));
 
     let drop_missing = view_cat.drop_view(&ident).unwrap_err();
@@ -622,6 +643,7 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
         drop_missing.downcast_ref::<CatalogError>(),
         Some(&CatalogError::NotFound(ident.to_string()))
     );
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
     assert_eq!(server.next().line, format!("DELETE {view_url} HTTP/1.1"));
 
     let load_missing = view_cat.load_view(&ident).unwrap_err();
@@ -630,6 +652,47 @@ fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
         Some(&CatalogError::NotFound(ident.to_string()))
     );
     assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    let req = ReplaceViewRequest::new(
+        schema_v2,
+        vec![ViewRepresentation::goose_sql(
+            "SELECT day, COUNT(*) AS cnt, region FROM events GROUP BY 1, 3",
+        )],
+        vec!["analytics".into(), "prod".into()],
+        1_700_000_006_000,
+    )
+    .with_default_catalog("prod");
+    let owner = WriteOrigin::managed("pipeline");
+    for err in [
+        catalog
+            .replace_view_with_origin(&ident, req.clone(), &WriteOrigin::Adhoc)
+            .unwrap_err(),
+        catalog
+            .drop_view_with_origin(&ident, &WriteOrigin::managed("other"))
+            .unwrap_err(),
+        catalog
+            .drop_view_if_match_with_origin(&ident, &v2_loc, &WriteOrigin::Adhoc)
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(err.downcast_ref::<CatalogError>(),Some(CatalogError::OwnershipConflict{managed_by,..}) if managed_by=="pipeline")
+        );
+        assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    }
+    let replaced = catalog.replace_view_with_origin(&ident, req, &owner)?;
+    assert_eq!(replaced.metadata.properties, managed.properties);
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    assert_eq!(server.next().line, format!("POST {view_url} HTTP/1.1"));
+    let stale = catalog
+        .drop_view_if_match_with_origin(&ident, &v2_loc, &owner)
+        .unwrap_err();
+    assert!(matches!(
+        stale.downcast_ref::<CatalogError>(),
+        Some(CatalogError::CommitConflict { .. })
+    ));
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    catalog.drop_view_with_origin(&ident, &owner)?;
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    assert_eq!(server.next().line, format!("DELETE {view_url} HTTP/1.1"));
     Ok(())
 }
 

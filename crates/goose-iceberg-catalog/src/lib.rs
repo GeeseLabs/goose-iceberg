@@ -87,6 +87,7 @@ pub mod s3_tables;
 #[cfg(feature = "s3-tables")]
 pub use s3_tables::S3TablesCatalog;
 pub mod view;
+pub use view::CatalogObjectKind;
 pub use view::CreateViewRequest;
 pub use view::LoadedView;
 pub use view::ReplaceViewRequest;
