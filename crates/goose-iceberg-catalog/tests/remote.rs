@@ -347,6 +347,231 @@ fn rest_ambiguous_commit_is_never_replayed() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "rest")]
+#[test]
+fn rest_view_crud_replace_and_error_mapping() -> Result<()> {
+    use goose_iceberg_catalog::CatalogError;
+    use goose_iceberg_catalog::CreateViewRequest;
+    use goose_iceberg_catalog::Namespace;
+    use goose_iceberg_catalog::ReplaceViewRequest;
+    use goose_iceberg_catalog::RestCatalog;
+    use goose_iceberg_catalog::TableIdent;
+    use goose_iceberg_catalog::ViewCatalog;
+    use goose_iceberg_spec::Schema;
+    use goose_iceberg_spec::ViewMetadata;
+    use goose_iceberg_spec::ViewRepresentation;
+
+    let ns = Namespace::new(["analytics", "prod"])?;
+    let ident = TableIdent::new(ns.clone(), "daily_agg")?;
+    let schema_v1 = Schema::new(
+        0,
+        vec![
+            Field::new(1, "day", "date", false),
+            Field::new(2, "cnt", "long", false),
+        ],
+    );
+    let view_v1 = ViewMetadata::create(
+        "fa6506c3-7681-40c8-86dc-e36561f83385",
+        format!("{ROOT}/analytics/prod/daily_agg"),
+        schema_v1.clone(),
+        vec![ViewRepresentation::goose_sql(
+            "SELECT day, COUNT(*) AS cnt FROM events GROUP BY 1",
+        )],
+        Some("prod".into()),
+        vec!["analytics".into(), "prod".into()],
+        BTreeMap::from([("owner".into(), "alice".into())]),
+        1_700_000_000_000,
+    )?;
+    let schema_v2 = Schema::new(
+        0,
+        vec![
+            Field::new(1, "day", "date", false),
+            Field::new(2, "cnt", "long", false),
+            Field::new(3, "region", "string", false),
+        ],
+    );
+    let view_v2 = view_v1.replace(
+        schema_v2.clone(),
+        vec![ViewRepresentation::goose_sql(
+            "SELECT day, COUNT(*) AS cnt, region FROM events GROUP BY 1, 3",
+        )],
+        Some("prod".into()),
+        vec!["analytics".into(), "prod".into()],
+        Some(BTreeMap::from([("tier".into(), "gold".into())])),
+        1_700_000_005_000,
+    )?;
+
+    let store = Arc::new(Store::default());
+    let v1_loc = format!("{ROOT}/analytics/prod/daily_agg/metadata/00001.metadata.json");
+    let v2_loc = format!("{ROOT}/analytics/prod/daily_agg/metadata/00002.metadata.json");
+    store.put(&v1_loc, &view_v1.to_bytes()?)?;
+
+    let server = Server::start(vec![
+        // 1. list_views
+        (
+            200,
+            json!({"identifiers": [{"namespace": ["analytics", "prod"], "name": "daily_agg"}]}),
+        ),
+        // 2. create_view success
+        (
+            200,
+            json!({"metadata-location": v1_loc, "metadata": view_v1}),
+        ),
+        // 3. create_view duplicate -> 409 AlreadyExists
+        (409, json!({"error": {"message": "already exists"}})),
+        // 4. load_view fallback via metadata-location (metadata omitted)
+        (200, json!({"metadata-location": v1_loc})),
+        // 5. replace_view: initial GET + POST commit
+        (
+            200,
+            json!({"metadata-location": v1_loc, "metadata": view_v1}),
+        ),
+        (
+            200,
+            json!({"metadata-location": v2_loc, "metadata": view_v2}),
+        ),
+        // 6. replace_view concurrent conflict: GET + 409 POST
+        (
+            200,
+            json!({"metadata-location": v2_loc, "metadata": view_v2}),
+        ),
+        (409, json!({"error": {"message": "conflict"}})),
+        // 7. drop_view success (204)
+        (204, json!({})),
+        // 8. drop_view missing -> 404 NotFound
+        (404, json!({})),
+        // 9. load_view missing -> 404 NotFound
+        (404, json!({})),
+    ])?;
+
+    let catalog = RestCatalog::new(
+        &server.endpoint,
+        "lake",
+        &["analytics", "prod"],
+        "placeholder",
+        ROOT,
+        store,
+    )?
+    .with_bearer_token("secret")?;
+
+    let views_base = "/v1/lake/namespaces/analytics%1Fprod/views";
+    let view_url = format!("{views_base}/daily_agg");
+
+    let view_cat: &dyn ViewCatalog = &catalog;
+    assert_eq!(view_cat.list_views(&ns)?, vec![ident.clone()]);
+    let r = server.next();
+    assert_eq!(r.line, format!("GET {views_base} HTTP/1.1"));
+    assert_eq!(r.headers["authorization"], "Bearer secret");
+
+    let create_req = CreateViewRequest::new(
+        schema_v1,
+        vec![ViewRepresentation::goose_sql(
+            "SELECT day, COUNT(*) AS cnt FROM events GROUP BY 1",
+        )],
+        vec!["analytics".into(), "prod".into()],
+        1_700_000_000_000,
+    )
+    .with_default_catalog("prod")
+    .with_properties(BTreeMap::from([("owner".into(), "alice".into())]));
+    let created = view_cat.create_view(&ident, create_req.clone())?;
+    assert_eq!(created.metadata, view_v1);
+    assert_eq!(created.metadata_location.as_deref(), Some(v1_loc.as_str()));
+    let r = server.next();
+    assert_eq!(r.line, format!("POST {views_base} HTTP/1.1"));
+    assert_eq!(r.body["name"], "daily_agg");
+    assert_eq!(r.body["view-version"]["version-id"], 1);
+    assert_eq!(
+        r.body["view-version"]["representations"][0]["dialect"],
+        "goose"
+    );
+
+    let dup_err = view_cat.create_view(&ident, create_req).unwrap_err();
+    assert_eq!(
+        dup_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(ident.to_string()))
+    );
+    assert_eq!(server.next().line, format!("POST {views_base} HTTP/1.1"));
+
+    let loaded = view_cat.load_view(&ident)?;
+    assert_eq!(loaded.metadata, view_v1);
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+
+    let replaced = view_cat.replace_view(
+        &ident,
+        ReplaceViewRequest::new(
+            schema_v2.clone(),
+            vec![ViewRepresentation::goose_sql(
+                "SELECT day, COUNT(*) AS cnt, region FROM events GROUP BY 1, 3",
+            )],
+            vec!["analytics".into(), "prod".into()],
+            1_700_000_005_000,
+        )
+        .with_default_catalog("prod")
+        .with_expected_etag(&v1_loc)
+        .with_properties(BTreeMap::from([("tier".into(), "gold".into())])),
+    )?;
+    assert_eq!(replaced.metadata, view_v2);
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    let post = server.next();
+    assert_eq!(post.line, format!("POST {view_url} HTTP/1.1"));
+    assert_eq!(
+        post.body["requirements"],
+        json!([{"type": "assert-view-uuid", "uuid": view_v1.view_uuid}])
+    );
+    let actions: Vec<&str> = post.body["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            "add-schema",
+            "add-view-version",
+            "set-current-view-version",
+            "set-properties",
+            "remove-properties",
+        ]
+    );
+
+    let conflict_err = view_cat
+        .replace_view(
+            &ident,
+            ReplaceViewRequest::new(
+                schema_v2,
+                vec![ViewRepresentation::goose_sql("SELECT 1")],
+                vec!["analytics".into(), "prod".into()],
+                1_700_000_006_000,
+            ),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        conflict_err.downcast_ref::<CatalogError>(),
+        Some(CatalogError::CommitConflict { resource, .. }) if resource == &ident.to_string()
+    ));
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    assert_eq!(server.next().line, format!("POST {view_url} HTTP/1.1"));
+
+    view_cat.drop_view(&ident)?;
+    assert_eq!(server.next().line, format!("DELETE {view_url} HTTP/1.1"));
+
+    let drop_missing = view_cat.drop_view(&ident).unwrap_err();
+    assert_eq!(
+        drop_missing.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::NotFound(ident.to_string()))
+    );
+    assert_eq!(server.next().line, format!("DELETE {view_url} HTTP/1.1"));
+
+    let load_missing = view_cat.load_view(&ident).unwrap_err();
+    assert_eq!(
+        load_missing.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::NotFound(ident.to_string()))
+    );
+    assert_eq!(server.next().line, format!("GET {view_url} HTTP/1.1"));
+    Ok(())
+}
+
 #[cfg(feature = "s3-tables")]
 #[test]
 fn s3_tables_cas_and_maintenance() -> Result<()> {

@@ -58,6 +58,16 @@ use goose_iceberg_spec::manifest;
 pub mod governance;
 #[cfg(any(feature = "rest", feature = "s3-tables"))]
 mod http;
+pub mod ownership;
+pub use ownership::CatalogError;
+pub use ownership::CommitOptions;
+pub use ownership::MANAGED_BY_GOOSEFLOW;
+pub use ownership::MANAGED_BY_POSTBERG;
+pub use ownership::MANAGED_BY_PROPERTY;
+pub use ownership::WriteOrigin;
+pub use ownership::check_managed_table_write;
+pub use ownership::check_managed_write;
+pub use ownership::table_properties;
 #[cfg(feature = "rest")]
 pub mod rest;
 pub mod retention;
@@ -66,14 +76,21 @@ pub use rest::RestCatalog;
 pub mod s3_cas;
 pub use s3_cas::CasObjectStore;
 pub use s3_cas::ConditionalWrite;
+pub use s3_cas::Namespace;
 pub use s3_cas::S3CasCatalog;
 pub use s3_cas::S3CasError;
 pub use s3_cas::S3CasTableHandle;
+pub use s3_cas::TableIdent;
 pub use s3_cas::VersionedObject;
 #[cfg(feature = "s3-tables")]
 pub mod s3_tables;
 #[cfg(feature = "s3-tables")]
 pub use s3_tables::S3TablesCatalog;
+pub mod view;
+pub use view::CreateViewRequest;
+pub use view::LoadedView;
+pub use view::ReplaceViewRequest;
+pub use view::ViewCatalog;
 #[cfg(feature = "local")]
 mod local;
 #[cfg(feature = "local")]
@@ -90,6 +107,10 @@ pub trait ObjectIO: Send + Sync {
 }
 pub trait Catalog: ObjectIO {
     fn location(&self) -> &str;
+    /// Human-readable table identifier used in diagnostics and ownership-fence errors.
+    fn table_name(&self) -> String {
+        self.location().to_owned()
+    }
     fn same_location(&self, other: &str) -> Result<bool> {
         Ok(self.location() == other)
     }
@@ -354,10 +375,25 @@ pub(crate) fn validate_transition(
 
 /// Validate retained allocations on all branches before CAS. The version read here
 /// is advisory. The adapter must repeat the version check under its write lock.
+///
+/// Uses [`WriteOrigin::Adhoc`] by default so existing callers are automatically
+/// prevented from mutating `goose.managed_by` tables. Use [`commit_with_options`]
+/// to supply an authorized [`WriteOrigin`].
 pub fn commit(
     catalog: &dyn Catalog,
     requirement: CommitRequirement<'_>,
     next: &TableMetadata,
+) -> Result<CommitOutcome> {
+    commit_with_options(catalog, requirement, next, &CommitOptions::default())
+}
+
+/// Like [`commit`], with explicit [`CommitOptions`] (for example a managed
+/// [`WriteOrigin`] or operator override).
+pub fn commit_with_options(
+    catalog: &dyn Catalog,
+    requirement: CommitRequirement<'_>,
+    next: &TableMetadata,
+    options: &CommitOptions,
 ) -> Result<CommitOutcome> {
     let expected = match requirement {
         CommitRequirement::Create => None,
@@ -374,6 +410,9 @@ pub fn commit(
     let prior = loaded
         .map(|(_, bytes)| TableMetadata::parse(&bytes))
         .transpose()?;
+    if let Some(prior_meta) = prior.as_ref() {
+        check_managed_table_write(&catalog.table_name(), prior_meta, &options.write_origin)?;
+    }
     validate_transition(catalog, prior.as_ref(), next)?;
     match catalog.compare_and_swap(expected, &next.to_bytes()?) {
         Ok(version) => Ok(CommitOutcome::Published(version)),
@@ -384,9 +423,22 @@ pub fn commit(
 
 /// Rebuild on a definitive conflict only. An uncertain publication must be
 /// reconciled by reloading the catalog and inspecting the intended snapshot.
+///
+/// Uses [`WriteOrigin::Adhoc`] by default; use [`update_with_options`] for
+/// managed writes or operator overrides.
 pub fn update(
     catalog: &dyn Catalog,
     retries: usize,
+    build: impl FnMut(Option<&TableMetadata>) -> Result<TableMetadata>,
+) -> Result<CommitOutcome> {
+    update_with_options(catalog, retries, &CommitOptions::default(), build)
+}
+
+/// Like [`update`], enforcing the ownership fence using `options.write_origin`.
+pub fn update_with_options(
+    catalog: &dyn Catalog,
+    retries: usize,
+    options: &CommitOptions,
     mut build: impl FnMut(Option<&TableMetadata>) -> Result<TableMetadata>,
 ) -> Result<CommitOutcome> {
     for attempt in 0..=retries {
@@ -395,10 +447,13 @@ pub fn update(
             .as_ref()
             .map(|(_, bytes)| TableMetadata::parse(bytes))
             .transpose()?;
+        if let Some(prior_meta) = prior.as_ref() {
+            check_managed_table_write(&catalog.table_name(), prior_meta, &options.write_origin)?;
+        }
         let requirement = loaded.as_ref().map_or(CommitRequirement::Create, |(v, _)| {
             CommitRequirement::Version(v)
         });
-        let result = commit(catalog, requirement, &build(prior.as_ref())?)?;
+        let result = commit_with_options(catalog, requirement, &build(prior.as_ref())?, options)?;
         if result != CommitOutcome::Conflict || attempt == retries {
             return Ok(result);
         }

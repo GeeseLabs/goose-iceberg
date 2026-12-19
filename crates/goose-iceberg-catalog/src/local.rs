@@ -13,6 +13,7 @@
 // limitations under the License.
 
 // Adapted from GooseFlow (Copyright 2026 GooseFlow Developers, Apache-2.0).
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::fs::{self};
 use std::io::Write;
@@ -22,13 +23,26 @@ use std::path::PathBuf;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
+use goose_iceberg_spec::ViewMetadata;
 use goose_iceberg_spec::location::duckdb_location;
 use goose_iceberg_spec::location::local_path;
+use uuid::Uuid;
 
 use super::Catalog;
+use super::CatalogError;
 use super::Conflict;
+use super::CreateViewRequest;
 use super::DurabilityUncertain;
+use super::LoadedView;
+use super::Namespace;
 use super::ObjectIO;
+use super::ReplaceViewRequest;
+use super::TableIdent;
+use super::ViewCatalog;
+use super::s3_cas::decode_segment;
+use super::s3_cas::encode_segment;
+use super::s3_cas::validate_ident;
+use super::s3_cas::validate_namespace;
 
 pub struct LocalCatalog {
     root: PathBuf,
@@ -170,6 +184,355 @@ impl LocalCatalog {
         File::open(dir)?.sync_all()?;
         Ok(())
     }
+
+    fn views_root(&self) -> PathBuf {
+        self.root.join("_catalog").join("views")
+    }
+
+    fn view_dir_for_namespace(&self, namespace: &Namespace) -> PathBuf {
+        let mut dir = self.views_root();
+        for level in namespace.levels() {
+            dir.push(encode_segment(level));
+        }
+        dir
+    }
+
+    fn view_file_path(&self, ident: &TableIdent) -> PathBuf {
+        self.view_dir_for_namespace(&ident.namespace)
+            .join(format!("{}.json", encode_segment(&ident.name)))
+    }
+
+    fn default_table_path(&self, ident: &TableIdent) -> PathBuf {
+        let mut dir = self.root.clone();
+        for level in ident.namespace.levels() {
+            dir.push(encode_segment(level));
+        }
+        dir.push(encode_segment(&ident.name));
+        dir
+    }
+
+    fn lock_views(&self) -> Result<File> {
+        let dir = self.views_root();
+        self.ensure_dir(&dir)?;
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join(".view.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn table_exists_for_ident(&self, ident: &TableIdent) -> Result<bool> {
+        let mut pointer = self.root.join("_catalog").join("tables");
+        for level in ident.namespace.levels() {
+            pointer.push(encode_segment(level));
+        }
+        pointer.push(format!("{}.json", encode_segment(&ident.name)));
+        if pointer.try_exists()? {
+            return Ok(true);
+        }
+
+        let encoded_meta = self.default_table_path(ident).join("metadata");
+        if Self::has_published_table_metadata(&encoded_meta)? {
+            return Ok(true);
+        }
+
+        let mut raw_dir = self.root.clone();
+        for level in ident.namespace.levels() {
+            raw_dir.push(level);
+        }
+        raw_dir.push(&ident.name);
+        let raw_meta = raw_dir.join("metadata");
+        if raw_meta != encoded_meta && Self::has_published_table_metadata(&raw_meta)? {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn has_published_table_metadata(metadata_dir: &Path) -> Result<bool> {
+        if !metadata_dir.is_dir() {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(metadata_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|n| n.ends_with(".metadata.json") || n == "version-hint.text")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn colliding_view_in_warehouse(&self) -> Result<Option<String>> {
+        for ancestor in self.root.ancestors().skip(1) {
+            let views_root = ancestor.join("_catalog").join("views");
+            if !views_root.is_dir() {
+                continue;
+            }
+            let Ok(relative) = self.root.strip_prefix(ancestor) else {
+                continue;
+            };
+            let parts: Vec<String> = relative
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
+                    _ => None,
+                })
+                .collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let (ns_parts, name_part) = (&parts[..parts.len() - 1], &parts[parts.len() - 1]);
+
+            let mut as_encoded = views_root.clone();
+            for part in ns_parts {
+                as_encoded.push(part);
+            }
+            as_encoded.push(format!("{name_part}.json"));
+            if as_encoded.try_exists()? {
+                let decoded_ns: Vec<String> = ns_parts
+                    .iter()
+                    .map(|p| decode_segment(p, &as_encoded.to_string_lossy()))
+                    .collect::<Result<_>>()?;
+                let decoded_name = decode_segment(name_part, &as_encoded.to_string_lossy())?;
+                return Ok(Some(format!("{}.{}", decoded_ns.join("."), decoded_name)));
+            }
+
+            let mut re_encoded = views_root;
+            for part in ns_parts {
+                re_encoded.push(encode_segment(part));
+            }
+            re_encoded.push(format!("{}.json", encode_segment(name_part)));
+            if re_encoded != as_encoded && re_encoded.try_exists()? {
+                return Ok(Some(format!("{}.{}", ns_parts.join("."), name_part)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Open a table-scoped [`LocalCatalog`] for `ident` under this warehouse root.
+    pub fn table_catalog(&self, ident: &TableIdent) -> Result<Self> {
+        validate_ident(ident)?;
+        Self::new(self.default_table_path(ident))
+    }
+
+    /// Compute the default local `file:///` location for a view under this warehouse root.
+    pub fn default_view_location(&self, ident: &TableIdent) -> Result<String> {
+        validate_ident(ident)?;
+        let path = self.default_table_path(ident);
+        let text = path.to_str().context("non-UTF8 view location")?;
+        duckdb_location(text)
+    }
+
+    /// Return whether a view exists at `ident` under `<warehouse>/_catalog/views/`.
+    pub fn view_exists(&self, ident: &TableIdent) -> Result<bool> {
+        validate_ident(ident)?;
+        Ok(self.view_file_path(ident).try_exists()?)
+    }
+
+    /// Atomically create a view under `<warehouse>/_catalog/views/<ns>/<view>.json`.
+    ///
+    /// Fails with [`CatalogError::AlreadyExists`] if a view or table already
+    /// exists at `ident`.
+    pub fn create_view(
+        &self,
+        ident: &TableIdent,
+        request: CreateViewRequest,
+    ) -> Result<LoadedView> {
+        validate_ident(ident)?;
+        let _lock = self.lock_views()?;
+        if self.table_exists_for_ident(ident)? {
+            return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+        }
+        let path = self.view_file_path(ident);
+        if path.try_exists()? {
+            return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+        }
+        let location = match request.location {
+            Some(loc) => loc,
+            None => self.default_view_location(ident)?,
+        };
+        let metadata = ViewMetadata::create(
+            Uuid::new_v4().to_string(),
+            location,
+            request.schema,
+            request.representations,
+            request.default_catalog,
+            request.default_namespace,
+            request.properties,
+            request.timestamp_ms,
+        )?;
+        let bytes = metadata.to_bytes()?;
+        let parent = path.parent().context("missing view parent directory")?;
+        self.ensure_dir(parent)?;
+        match self.install(&path, &bytes, false) {
+            Ok(()) => {}
+            Err(err)
+                if err
+                    .downcast_ref::<tempfile::PersistError>()
+                    .is_some_and(|e| e.error.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+            }
+            Err(err) => return Err(err),
+        }
+        self.sync_directory(&path).context(DurabilityUncertain)?;
+        let etag = local_view_etag(metadata.current_version_id, &bytes);
+        let metadata_location = duckdb_location(path.to_str().context("non-UTF8 view path")?)?;
+        Ok(LoadedView {
+            ident: ident.clone(),
+            metadata,
+            etag: Some(etag),
+            metadata_location: Some(metadata_location),
+        })
+    }
+
+    /// Load a local Iceberg View v1 from `<warehouse>/_catalog/views/<ns>/<view>.json`.
+    pub fn load_view(&self, ident: &TableIdent) -> Result<LoadedView> {
+        validate_ident(ident)?;
+        let path = self.view_file_path(ident);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CatalogError::NotFound(ident.to_string()).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let metadata = ViewMetadata::parse(&bytes)?;
+        let etag = local_view_etag(metadata.current_version_id, &bytes);
+        let metadata_location = duckdb_location(path.to_str().context("non-UTF8 view path")?)?;
+        Ok(LoadedView {
+            ident: ident.clone(),
+            metadata,
+            etag: Some(etag),
+            metadata_location: Some(metadata_location),
+        })
+    }
+
+    /// Atomically replace an existing local view, verifying `expected_etag` when supplied.
+    pub fn replace_view(
+        &self,
+        ident: &TableIdent,
+        request: ReplaceViewRequest,
+    ) -> Result<LoadedView> {
+        validate_ident(ident)?;
+        let _lock = self.lock_views()?;
+        let path = self.view_file_path(ident);
+        let prior_bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CatalogError::NotFound(ident.to_string()).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let prior = ViewMetadata::parse(&prior_bytes)?;
+        let current_etag = local_view_etag(prior.current_version_id, &prior_bytes);
+        if let Some(expected) = request.expected_etag.as_deref() {
+            ensure!(!expected.is_empty(), "expected ETag cannot be empty");
+            if current_etag != expected {
+                return Err(CatalogError::CommitConflict {
+                    resource: ident.to_string(),
+                    detail: format!("expected etag {expected}"),
+                }
+                .into());
+            }
+        }
+        let next = prior.replace(
+            request.schema,
+            request.representations,
+            request.default_catalog,
+            request.default_namespace,
+            request.properties,
+            request.timestamp_ms,
+        )?;
+        next.validate_transition(&prior)?;
+        let next_bytes = next.to_bytes()?;
+        self.install(&path, &next_bytes, true)?;
+        self.sync_directory(&path).context(DurabilityUncertain)?;
+        let etag = local_view_etag(next.current_version_id, &next_bytes);
+        let metadata_location = duckdb_location(path.to_str().context("non-UTF8 view path")?)?;
+        Ok(LoadedView {
+            ident: ident.clone(),
+            metadata: next,
+            etag: Some(etag),
+            metadata_location: Some(metadata_location),
+        })
+    }
+
+    /// Drop a local view file atomically under the view lock.
+    pub fn drop_view(&self, ident: &TableIdent) -> Result<()> {
+        validate_ident(ident)?;
+        let _lock = self.lock_views()?;
+        let path = self.view_file_path(ident);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CatalogError::NotFound(ident.to_string()).into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.sync_directory(&path).context(DurabilityUncertain)?;
+        Ok(())
+    }
+
+    /// List all views directly under `namespace`.
+    pub fn list_views(&self, namespace: &Namespace) -> Result<Vec<TableIdent>> {
+        validate_namespace(namespace)?;
+        let dir = self.view_dir_for_namespace(namespace);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut views = BTreeSet::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(encoded_name) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+                continue;
+            };
+            let decoded = decode_segment(encoded_name, &entry.path().to_string_lossy())?;
+            views.insert(TableIdent::new(namespace.clone(), decoded)?);
+        }
+        Ok(views.into_iter().collect())
+    }
+}
+
+fn local_view_etag(version_id: i64, bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("\"local-v{version_id}-{hash:016x}\"")
+}
+
+impl ViewCatalog for LocalCatalog {
+    fn create_view(&self, ident: &TableIdent, request: CreateViewRequest) -> Result<LoadedView> {
+        LocalCatalog::create_view(self, ident, request)
+    }
+
+    fn replace_view(&self, ident: &TableIdent, request: ReplaceViewRequest) -> Result<LoadedView> {
+        LocalCatalog::replace_view(self, ident, request)
+    }
+
+    fn load_view(&self, ident: &TableIdent) -> Result<LoadedView> {
+        LocalCatalog::load_view(self, ident)
+    }
+
+    fn drop_view(&self, ident: &TableIdent) -> Result<()> {
+        LocalCatalog::drop_view(self, ident)
+    }
+
+    fn list_views(&self, namespace: &Namespace) -> Result<Vec<TableIdent>> {
+        LocalCatalog::list_views(self, namespace)
+    }
 }
 
 impl Catalog for LocalCatalog {
@@ -211,6 +574,11 @@ impl Catalog for LocalCatalog {
         Ok(Some((v.to_string(), fs::read(path)?)))
     }
     fn compare_and_swap(&self, expected: Option<&str>, metadata: &[u8]) -> Result<String> {
+        if expected.is_none()
+            && let Some(view_name) = self.colliding_view_in_warehouse()?
+        {
+            return Err(CatalogError::AlreadyExists(view_name).into());
+        }
         let dir = self.metadata();
         self.ensure_dir(&dir)?;
         let lock = File::options()

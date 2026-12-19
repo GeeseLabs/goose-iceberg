@@ -38,10 +38,12 @@ mod metadata;
 pub mod puffin;
 mod schema;
 pub mod transform;
+pub mod view;
 
 pub use manifest::Entry;
 pub use metadata::*;
 pub use schema::*;
+pub use view::*;
 pub const ROW_ID: i32 = 2147483540;
 pub const UPDATED_ID: i32 = 2147483539;
 pub const PATH_ID: i32 = 2147483546;

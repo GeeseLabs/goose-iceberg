@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! S3 Tables maintenance preconditions, independent of AWS clients.
+//! Table maintenance and ownership preconditions, independent of AWS clients.
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::fixed_width;
+
+use crate::WriteOrigin;
+use crate::check_managed_table_write;
 
 pub fn validate_compaction(table: &TableMetadata, managed: bool) -> Result<()> {
     if managed {
@@ -30,6 +33,29 @@ pub fn validate_compaction(table: &TableMetadata, managed: bool) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Enforce both the `goose.managed_by` ownership fence and compaction schema
+/// preconditions before running table compaction / file-rewrite (`OPTIMIZE`).
+pub fn validate_compaction_with_origin(
+    table_name: &str,
+    table: &TableMetadata,
+    managed_service_compaction: bool,
+    origin: &WriteOrigin,
+) -> Result<()> {
+    check_managed_table_write(table_name, table, origin)?;
+    validate_compaction(table, managed_service_compaction)
+}
+
+/// Enforce the `goose.managed_by` ownership fence before executing mutating
+/// maintenance actions such as snapshot expiration or orphan rewrite commits.
+pub fn validate_maintenance_write(
+    table_name: &str,
+    table: &TableMetadata,
+    origin: &WriteOrigin,
+) -> Result<()> {
+    check_managed_table_write(table_name, table, origin)?;
     Ok(())
 }
 

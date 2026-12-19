@@ -23,22 +23,33 @@ use std::sync::atomic::Ordering;
 use anyhow::Result;
 use anyhow::bail;
 use goose_iceberg_catalog::CasObjectStore;
+use goose_iceberg_catalog::CatalogError;
+use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::CommitOutcome;
 use goose_iceberg_catalog::CommitRequirement;
 use goose_iceberg_catalog::ConditionalWrite;
+use goose_iceberg_catalog::CreateViewRequest;
 use goose_iceberg_catalog::DurabilityUncertain;
+use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
+use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
+use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::ReplaceViewRequest;
 use goose_iceberg_catalog::S3CasCatalog;
 use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::VersionedObject;
+use goose_iceberg_catalog::ViewCatalog;
+use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::commit;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 use goose_iceberg_catalog::update;
 use goose_iceberg_spec::Entry;
 use goose_iceberg_spec::Field;
+use goose_iceberg_spec::Schema;
 use goose_iceberg_spec::Snapshot;
 use goose_iceberg_spec::TableMetadata;
+use goose_iceberg_spec::ViewRepresentation;
 use goose_iceberg_spec::manifest;
 
 const WAREHOUSE: &str = "s3://lake/warehouse";
@@ -211,6 +222,23 @@ impl CasObjectStore for InMemoryCasStore {
         self.validate_object_path(path)?;
         self.state.lock().unwrap().objects.remove(path);
         Ok(())
+    }
+
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite> {
+        self.validate_object_path(path)?;
+        let mut guard = self.state.lock().unwrap();
+        match guard.objects.get(path) {
+            Some((current_etag, _)) if current_etag == expected_etag => {
+                guard.objects.remove(path);
+                Ok(ConditionalWrite::Written {
+                    etag: expected_etag.to_owned(),
+                })
+            }
+            _ => {
+                self.if_match_conflicts.fetch_add(1, Ordering::Relaxed);
+                Ok(ConditionalWrite::PreconditionFailed)
+            }
+        }
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
@@ -828,5 +856,260 @@ fn durability_uncertain_preserves_staged_metadata() -> Result<()> {
 
     // Sanity: store keys remain well-formed under warehouse.
     assert!(store.keys().iter().all(|k| k.starts_with(WAREHOUSE)));
+    Ok(())
+}
+
+fn sample_view_schema(schema_id: i32) -> Schema {
+    Schema::new(
+        schema_id,
+        vec![
+            Field::new(1, "id", "long", true),
+            Field::new(2, "total", "double", false),
+        ],
+    )
+}
+
+#[test]
+fn s3_cas_view_crud_cas_conflicts_and_table_view_collisions() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("analytics")?;
+    let nested = Namespace::new(["analytics", "prod"])?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+    catalog.create_namespace(&nested, BTreeMap::new())?;
+
+    let view_id = TableIdent::new(nested.clone(), "daily.orders")?;
+    let create_req = CreateViewRequest::new(
+        sample_view_schema(0),
+        vec![ViewRepresentation::goose_sql(
+            "SELECT id, amount AS total FROM orders",
+        )],
+        vec!["analytics".into(), "prod".into()],
+        1_700_000_000_000,
+    )
+    .with_default_catalog("lake")
+    .with_properties(BTreeMap::from([("owner".into(), "bi".into())]));
+
+    let created = catalog.create_view(&view_id, create_req.clone())?;
+    assert_eq!(created.metadata.current_version_id, 1);
+    assert_eq!(
+        created.metadata_location.as_deref(),
+        Some("s3://lake/warehouse/_catalog/views/analytics/prod/daily%2Eorders.json")
+    );
+    assert!(catalog.view_exists(&view_id)?);
+
+    // If-None-Match duplicate create fails with AlreadyExists.
+    let dup_err = catalog.create_view(&view_id, create_req).unwrap_err();
+    assert_eq!(
+        dup_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(view_id.to_string()))
+    );
+
+    // Direction 1 collision: cannot create a table with the same identifier as an existing view.
+    let table_loc = catalog.default_table_location(&view_id)?;
+    let table_meta = empty_metadata(&table_loc, "cccccccc-cccc-4ccc-8ccc-cccccccccccc")?;
+    let tbl_collision = catalog.create_table(&view_id, &table_meta).unwrap_err();
+    assert_eq!(
+        tbl_collision.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(view_id.to_string()))
+    );
+    assert_eq!(store.count_metadata_files(&table_loc), 0);
+    assert!(!catalog.table_exists(&view_id)?);
+
+    // Direction 2 collision: cannot create a view with the same identifier as an existing table.
+    let tbl_id = TableIdent::new(nested.clone(), "raw_events")?;
+    let raw_loc = catalog.default_table_location(&tbl_id)?;
+    let raw_meta = empty_metadata(&raw_loc, "dddddddd-dddd-4ddd-8ddd-dddddddddddd")?;
+    catalog.create_table(&tbl_id, &raw_meta)?;
+    let view_collision = catalog
+        .create_view(
+            &tbl_id,
+            CreateViewRequest::new(
+                sample_view_schema(0),
+                vec![ViewRepresentation::goose_sql(
+                    "SELECT 1 AS id, 2.0 AS total",
+                )],
+                vec!["analytics".into(), "prod".into()],
+                1_700_000_000_010,
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(
+        view_collision.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(tbl_id.to_string()))
+    );
+    assert!(!catalog.view_exists(&tbl_id)?);
+
+    // Rename table onto existing view is also rejected with AlreadyExists.
+    let rename_collision = catalog.rename_table(&tbl_id, &view_id).unwrap_err();
+    assert_eq!(
+        rename_collision.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AlreadyExists(view_id.to_string()))
+    );
+
+    // Load & replace view with If-Match ETag CAS.
+    let loaded = catalog.load_view(&view_id)?;
+    assert_eq!(loaded.metadata, created.metadata);
+    let v1_etag = loaded.etag.clone().unwrap();
+
+    let v2 = catalog.replace_view(
+        &view_id,
+        ReplaceViewRequest::new(
+            Schema::new(
+                0,
+                vec![
+                    Field::new(1, "id", "long", true),
+                    Field::new(2, "total", "double", false),
+                    Field::new(3, "currency", "string", false),
+                ],
+            ),
+            vec![ViewRepresentation::goose_sql(
+                "SELECT id, amount AS total, currency FROM orders",
+            )],
+            vec!["analytics".into(), "prod".into()],
+            1_700_000_001_000,
+        )
+        .with_expected_etag(&v1_etag),
+    )?;
+    assert_eq!(v2.metadata.current_version_id, 2);
+    assert_eq!(v2.metadata.versions.len(), 2);
+    assert_eq!(v2.metadata.current_schema_id()?, 1);
+    assert_ne!(v2.etag, created.etag);
+
+    // Stale ETag replace fails with CommitConflict and leaves v2 untouched.
+    let conflict = catalog
+        .replace_view(
+            &view_id,
+            ReplaceViewRequest::new(
+                sample_view_schema(0),
+                vec![ViewRepresentation::goose_sql(
+                    "SELECT 0 AS id, 0.0 AS total",
+                )],
+                vec!["analytics".into(), "prod".into()],
+                1_700_000_002_000,
+            )
+            .with_expected_etag(&v1_etag),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        conflict.downcast_ref::<CatalogError>(),
+        Some(CatalogError::CommitConflict { resource, .. }) if resource == &view_id.to_string()
+    ));
+    assert_eq!(catalog.load_view(&view_id)?.metadata.current_version_id, 2);
+
+    // Stale ETag conditional drop also fails with CommitConflict.
+    let drop_conflict = catalog.drop_view_if_match(&view_id, &v1_etag).unwrap_err();
+    assert!(matches!(
+        drop_conflict.downcast_ref::<CatalogError>(),
+        Some(CatalogError::CommitConflict { .. })
+    ));
+
+    // List views via ViewCatalog trait object.
+    let view_cat: &dyn ViewCatalog = &catalog;
+    assert_eq!(view_cat.list_views(&nested)?, vec![view_id.clone()]);
+
+    // Namespace containing a view cannot be dropped even after dropping its table.
+    catalog.drop_table(&tbl_id, true)?;
+    let ns_err = catalog.drop_namespace(&nested).unwrap_err();
+    assert_eq!(
+        ns_err.downcast_ref::<S3CasError>(),
+        Some(&S3CasError::NamespaceNotEmpty(nested.clone()))
+    );
+
+    // Drop view succeeds, second drop and load return NotFound, and namespace can now be dropped.
+    view_cat.drop_view(&view_id)?;
+    assert!(!catalog.view_exists(&view_id)?);
+    assert_eq!(
+        view_cat
+            .load_view(&view_id)
+            .unwrap_err()
+            .downcast_ref::<CatalogError>(),
+        Some(&CatalogError::NotFound(view_id.to_string()))
+    );
+    assert_eq!(
+        view_cat
+            .drop_view(&view_id)
+            .unwrap_err()
+            .downcast_ref::<CatalogError>(),
+        Some(&CatalogError::NotFound(view_id.to_string()))
+    );
+    catalog.drop_namespace(&nested)?;
+    Ok(())
+}
+
+#[test]
+fn s3_cas_managed_by_ownership_fence_blocks_adhoc_and_wrong_manager() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("managed")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+
+    let ident = TableIdent::new(ns, "accounts")?;
+    let loc = catalog.default_table_location(&ident)?;
+    let mut raw = empty_metadata(&loc, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")?
+        .json()
+        .clone();
+    raw["properties"][MANAGED_BY_PROPERTY] = serde_json::json!(MANAGED_BY_POSTBERG);
+    let managed = TableMetadata::validate(raw)?;
+    let created = catalog.create_table(&ident, &managed)?;
+    assert_eq!(store.count_metadata_files(&loc), 1);
+
+    // Prepare a replace/compaction commit proposal.
+    let v2 = append_snapshot(store.as_ref(), &created.metadata, 901, 0, &[])?;
+    let mut replace_raw = v2.json().clone();
+    replace_raw["snapshots"][0]["summary"]["operation"] = serde_json::json!("replace");
+    let replace_v2 = TableMetadata::validate(replace_raw)?;
+
+    // Adhoc (default commit_table) is blocked before staging any metadata file.
+    let adhoc_err = catalog
+        .commit_table(&ident, &created.etag, &replace_v2)
+        .unwrap_err();
+    assert_eq!(
+        adhoc_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: "adhoc".to_owned(),
+        })
+    );
+    assert_eq!(store.count_metadata_files(&loc), 1);
+
+    // Wrong manager (gooseflow) is blocked.
+    let wrong_mgr_err = catalog
+        .commit_table_with_options(
+            &ident,
+            &created.etag,
+            &replace_v2,
+            &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_GOOSEFLOW)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        wrong_mgr_err.downcast_ref::<CatalogError>(),
+        Some(&CatalogError::OwnershipConflict {
+            table: ident.to_string(),
+            managed_by: MANAGED_BY_POSTBERG.to_owned(),
+            writer: MANAGED_BY_GOOSEFLOW.to_owned(),
+        })
+    );
+    assert_eq!(store.count_metadata_files(&loc), 1);
+
+    // Owning manager (postberg) succeeds.
+    let committed = catalog.commit_table_with_options(
+        &ident,
+        &created.etag,
+        &replace_v2,
+        &CommitOptions::new().with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG)),
+    )?;
+    assert_eq!(committed.pointer.metadata_version, 2);
+
+    // Explicit Override escape hatch also succeeds.
+    let v3 = append_snapshot(store.as_ref(), &committed.metadata, 902, 0, &[])?;
+    let overridden = catalog.commit_table_with_options(
+        &ident,
+        &committed.etag,
+        &v3,
+        &CommitOptions::new().with_write_origin(WriteOrigin::Override),
+    )?;
+    assert_eq!(overridden.pointer.metadata_version, 3);
     Ok(())
 }
