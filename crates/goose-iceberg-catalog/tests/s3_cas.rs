@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[macro_use]
+#[path = "common/view_fence.rs"]
+mod view_fence;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1944,5 +1948,30 @@ fn s3_cas_table_view_two_key_race_rolls_back_table_writes() -> Result<()> {
     assert!(!catalog.table_exists(&t3)?);
     assert!(catalog.view_exists(&t3)?);
     assert_eq!(store.count_metadata_files(&loc3), 0);
+    Ok(())
+}
+
+#[test]
+fn managed_view_writes_and_ambiguous_pointers() -> Result<()> {
+    use goose_iceberg_catalog::CatalogObjectKind;
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("analytics")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+    let id = TableIdent::new(ns, "daily")?;
+    check_view_fence!(catalog, id, sample_view_schema(0));
+    store.put(
+        &format!("{WAREHOUSE}/_catalog/tables/analytics/daily.json"),
+        b"{}",
+    )?;
+    assert_eq!(
+        catalog
+            .resolve_object(&id)
+            .unwrap_err()
+            .downcast_ref::<CatalogError>(),
+        Some(&CatalogError::AmbiguousIdentifier(id.to_string()))
+    );
+    catalog.drop_view_with_origin(&id, &WriteOrigin::Override)?;
+    assert_eq!(catalog.resolve_object(&id)?, Some(CatalogObjectKind::Table));
     Ok(())
 }

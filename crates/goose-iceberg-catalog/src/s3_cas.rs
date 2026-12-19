@@ -963,6 +963,16 @@ impl S3CasCatalog {
         self.default_table_location(ident)
     }
 
+    /// Probe both object types and report conflicting pointers without choosing a winner.
+    pub fn resolve_object(&self, ident: &TableIdent) -> Result<Option<crate::CatalogObjectKind>> {
+        validate_ident(ident)?;
+        crate::CatalogObjectKind::resolve(
+            ident,
+            self.table_exists(ident)?,
+            self.view_exists(ident)?,
+        )
+    }
+
     /// Return whether a view at `ident` exists in the catalog.
     pub fn view_exists(&self, ident: &TableIdent) -> Result<bool> {
         validate_ident(ident)?;
@@ -1045,8 +1055,19 @@ impl S3CasCatalog {
         ident: &TableIdent,
         request: ReplaceViewRequest,
     ) -> Result<LoadedView> {
+        self.replace_view_with_origin(ident, request, &crate::WriteOrigin::Adhoc)
+    }
+
+    /// Check the current owner's write policy before replacing a view.
+    pub fn replace_view_with_origin(
+        &self,
+        ident: &TableIdent,
+        request: ReplaceViewRequest,
+        origin: &crate::WriteOrigin,
+    ) -> Result<LoadedView> {
         validate_ident(ident)?;
         let loaded = self.load_view(ident)?;
+        crate::check_managed_write(&ident.to_string(), &loaded.metadata.properties, origin)?;
         let current_etag = loaded.etag.as_deref().context("loaded view missing ETag")?;
         let expected_etag = match request.expected_etag {
             Some(expected) => {
@@ -1091,44 +1112,47 @@ impl S3CasCatalog {
 
     /// Drop a view using conditional `If-Match` against the loaded ETag.
     pub fn drop_view(&self, ident: &TableIdent) -> Result<()> {
-        validate_ident(ident)?;
-        let path = self.view_path(ident);
-        let obj = self
-            .store
-            .get_with_etag(&path)?
-            .ok_or_else(|| CatalogError::NotFound(ident.to_string()))?;
-        match self.store.delete_if_match(&path, &obj.etag) {
-            Ok(ConditionalWrite::Written { .. }) => Ok(()),
-            Ok(ConditionalWrite::PreconditionFailed) => Err(CatalogError::CommitConflict {
-                resource: ident.to_string(),
-                detail: format!("expected etag {}", obj.etag),
-            }
-            .into()),
-            Err(err) => Err(err.context(DurabilityUncertain)),
-        }
+        self.drop_view_with_origin(ident, &crate::WriteOrigin::Adhoc)
     }
 
-    /// Drop a view only if its current ETag matches `expected_etag`.
+    /// Drop a view after checking the current owner's write policy.
+    pub fn drop_view_with_origin(
+        &self,
+        ident: &TableIdent,
+        origin: &crate::WriteOrigin,
+    ) -> Result<()> {
+        self.drop_view_checked(ident, None, origin)
+    }
+
+    /// Check the expected view version before dropping as an ad-hoc writer.
     pub fn drop_view_if_match(&self, ident: &TableIdent, expected_etag: &str) -> Result<()> {
-        validate_ident(ident)?;
-        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
-        let path = self.view_path(ident);
-        let obj = self
-            .store
-            .get_with_etag(&path)?
-            .ok_or_else(|| CatalogError::NotFound(ident.to_string()))?;
-        if obj.etag != expected_etag {
-            return Err(CatalogError::CommitConflict {
-                resource: ident.to_string(),
-                detail: format!("expected etag {expected_etag}"),
-            }
-            .into());
-        }
-        match self.store.delete_if_match(&path, expected_etag) {
+        self.drop_view_if_match_with_origin(ident, expected_etag, &crate::WriteOrigin::Adhoc)
+    }
+
+    /// Check both ownership and the expected view version before deletion.
+    pub fn drop_view_if_match_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        origin: &crate::WriteOrigin,
+    ) -> Result<()> {
+        self.drop_view_checked(ident, Some(expected_etag), origin)
+    }
+
+    fn drop_view_checked(
+        &self,
+        ident: &TableIdent,
+        expected: Option<&str>,
+        origin: &crate::WriteOrigin,
+    ) -> Result<()> {
+        let loaded = self.load_view(ident)?;
+        loaded.check_drop(origin, expected)?;
+        let tag = loaded.etag.as_deref().context("loaded view missing ETag")?;
+        match self.store.delete_if_match(&self.view_path(ident), tag) {
             Ok(ConditionalWrite::Written { .. }) => Ok(()),
             Ok(ConditionalWrite::PreconditionFailed) => Err(CatalogError::CommitConflict {
                 resource: ident.to_string(),
-                detail: format!("expected etag {expected_etag}"),
+                detail: format!("expected etag {tag}"),
             }
             .into()),
             Err(err) => Err(err.context(DurabilityUncertain)),

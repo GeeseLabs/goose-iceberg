@@ -306,8 +306,19 @@ impl RestCatalog {
         ident: &TableIdent,
         request: ReplaceViewRequest,
     ) -> Result<LoadedView> {
+        self.replace_view_with_origin(ident, request, &crate::WriteOrigin::Adhoc)
+    }
+
+    /// Check the current owner's write policy before replacing a view.
+    pub fn replace_view_with_origin(
+        &self,
+        ident: &TableIdent,
+        request: ReplaceViewRequest,
+        origin: &crate::WriteOrigin,
+    ) -> Result<LoadedView> {
         let url = self.view_url(ident)?;
         let loaded = self.load_view(ident)?;
+        crate::check_managed_write(&ident.to_string(), &loaded.metadata.properties, origin)?;
         if let Some(expected) = request.expected_etag.as_deref() {
             ensure!(!expected.is_empty(), "expected ETag cannot be empty");
             if loaded.etag.as_deref() != Some(expected) {
@@ -423,6 +434,44 @@ impl RestCatalog {
 
     /// Drop an Iceberg View v1 (`DELETE /v1/{prefix}/namespaces/{ns}/views/{view}`).
     pub fn drop_view(&self, ident: &TableIdent) -> Result<()> {
+        self.drop_view_with_origin(ident, &crate::WriteOrigin::Adhoc)
+    }
+
+    /// Drop a view after checking the current owner's write policy.
+    /// REST compares the metadata location at GET time. DELETE is not atomic with GET.
+    pub fn drop_view_with_origin(
+        &self,
+        ident: &TableIdent,
+        origin: &crate::WriteOrigin,
+    ) -> Result<()> {
+        self.drop_view_checked(ident, None, origin)
+    }
+
+    /// Check the expected view version before dropping as an ad-hoc writer.
+    /// REST compares the metadata location at GET time. DELETE is not atomic with GET.
+    pub fn drop_view_if_match(&self, ident: &TableIdent, expected_etag: &str) -> Result<()> {
+        self.drop_view_if_match_with_origin(ident, expected_etag, &crate::WriteOrigin::Adhoc)
+    }
+
+    /// Check both ownership and the expected view version before deletion.
+    /// REST compares the metadata location at GET time. DELETE is not atomic with GET.
+    pub fn drop_view_if_match_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        origin: &crate::WriteOrigin,
+    ) -> Result<()> {
+        self.drop_view_checked(ident, Some(expected_etag), origin)
+    }
+
+    fn drop_view_checked(
+        &self,
+        ident: &TableIdent,
+        expected: Option<&str>,
+        origin: &crate::WriteOrigin,
+    ) -> Result<()> {
+        let loaded = self.load_view(ident)?;
+        loaded.check_drop(origin, expected)?;
         let url = self.view_url(ident)?;
         let req = self
             .client
