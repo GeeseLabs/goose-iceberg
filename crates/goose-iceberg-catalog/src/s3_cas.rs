@@ -55,6 +55,7 @@ use crate::LoadedView;
 use crate::ObjectIO;
 use crate::ReplaceViewRequest;
 use crate::ViewCatalog;
+use crate::WriteOrigin;
 use crate::check_managed_table_write;
 use crate::validate_transition;
 
@@ -684,6 +685,23 @@ impl S3CasCatalog {
     }
 
     /// Atomically advance a table to `next` using `If-Match: expected_etag` and
+    /// an explicit [`WriteOrigin`].
+    pub fn commit_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        next: &TableMetadata,
+        origin: &WriteOrigin,
+    ) -> Result<CommittedTable> {
+        self.commit_table_with_options(
+            ident,
+            expected_etag,
+            next,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Atomically advance a table to `next` using `If-Match: expected_etag` and
     /// explicit [`CommitOptions`].
     ///
     /// Performs ownership-fence enforcement and full Iceberg transition
@@ -761,17 +779,52 @@ impl S3CasCatalog {
 
     /// Drop a table pointer and, when `purge` is `true`, delete objects under
     /// the table's location after the pointer has been removed.
+    ///
+    /// Enforces the `goose.managed_by` ownership fence using
+    /// [`WriteOrigin::Adhoc`] by default. Use [`Self::drop_table_with_options`]
+    /// or [`Self::drop_table_with_origin`] for managed drops or operator
+    /// overrides.
     pub fn drop_table(&self, ident: &TableIdent, purge: bool) -> Result<()> {
+        self.drop_table_with_options(ident, purge, &CommitOptions::default())
+    }
+
+    /// Drop a table pointer with an explicit [`WriteOrigin`] and, when `purge`
+    /// is `true`, delete objects under the table's location after the pointer
+    /// has been removed.
+    pub fn drop_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        purge: bool,
+        origin: &WriteOrigin,
+    ) -> Result<()> {
+        self.drop_table_with_options(
+            ident,
+            purge,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Drop a table pointer with explicit [`CommitOptions`] and, when `purge`
+    /// is `true`, delete objects under the table's location after the pointer
+    /// has been removed.
+    pub fn drop_table_with_options(
+        &self,
+        ident: &TableIdent,
+        purge: bool,
+        options: &CommitOptions,
+    ) -> Result<()> {
         validate_ident(ident)?;
         let pointer_path = self.table_pointer_path(ident);
         let obj = self
             .store
             .get_with_etag(&pointer_path)?
             .ok_or_else(|| S3CasError::TableNotFound(ident.clone()))?;
+        let pointer = parse_table_pointer(&pointer_path, &obj.bytes)?;
+        let raw = self.store.get(&pointer.metadata_location)?;
+        let metadata = TableMetadata::parse(&raw)?;
+        check_managed_table_write(&ident.to_string(), &metadata, &options.write_origin)?;
+
         let purge_prefix = if purge {
-            let pointer = parse_table_pointer(&pointer_path, &obj.bytes)?;
-            let raw = self.store.get(&pointer.metadata_location)?;
-            let metadata = TableMetadata::parse(&raw)?;
             let table_location = extract_table_location(&metadata)?;
             let catalog_root = self.catalog_root();
             ensure!(
@@ -1069,6 +1122,7 @@ impl S3CasCatalog {
             ident,
             location,
             pointer_path,
+            write_origin: WriteOrigin::Adhoc,
         })
     }
 
@@ -1176,9 +1230,22 @@ pub struct S3CasTableHandle {
     ident: TableIdent,
     location: String,
     pointer_path: String,
+    write_origin: WriteOrigin,
 }
 
 impl S3CasTableHandle {
+    /// Attach an explicit [`WriteOrigin`] used to enforce the
+    /// `goose.managed_by` ownership fence in [`Catalog::compare_and_swap`].
+    pub fn with_write_origin(mut self, origin: WriteOrigin) -> Self {
+        self.write_origin = origin;
+        self
+    }
+
+    /// Return the [`WriteOrigin`] enforced by this handle.
+    pub fn write_origin(&self) -> &WriteOrigin {
+        &self.write_origin
+    }
+
     /// Return the table identifier bound to this handle.
     pub fn ident(&self) -> &TableIdent {
         &self.ident
@@ -1240,6 +1307,7 @@ impl Catalog for S3CasTableHandle {
                 if self.catalog.view_exists(&self.ident)? {
                     return Err(CatalogError::AlreadyExists(self.ident.to_string()).into());
                 }
+                check_managed_table_write(&self.table_name(), &next, &self.write_origin)?;
                 let metadata_location = self.catalog.stage_metadata(&self.location, 1, metadata)?;
                 let pointer = TablePointer {
                     format_version: POINTER_FORMAT_VERSION,
@@ -1273,6 +1341,9 @@ impl Catalog for S3CasTableHandle {
                     return Err(Conflict.into());
                 }
                 let prior_pointer = parse_table_pointer(&self.pointer_path, &current.bytes)?;
+                let prior_raw = self.catalog.store.get(&prior_pointer.metadata_location)?;
+                let prior_metadata = TableMetadata::parse(&prior_raw)?;
+                check_managed_table_write(&self.table_name(), &prior_metadata, &self.write_origin)?;
                 ensure!(prior_pointer.table_uuid == next_uuid, "wrong table UUID");
                 let next_version = prior_pointer
                     .metadata_version
