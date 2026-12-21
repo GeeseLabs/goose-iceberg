@@ -45,6 +45,8 @@ use tokio::runtime::Builder;
 use tokio::runtime::Handle;
 use tokio::runtime::Runtime;
 
+mod cpu;
+
 pub trait StorageOps: ObjectIO {
     fn exists(&self, path: &str) -> Result<bool>;
     fn head_len(&self, path: &str) -> Result<u64>;
@@ -60,7 +62,7 @@ pub trait StorageOps: ObjectIO {
 fn wait<T: Send>(task: impl Future<Output = Result<T>> + Send) -> Result<T> {
     static RT: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
         Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(cpu::workers())
             .enable_all()
             .build()
     });
