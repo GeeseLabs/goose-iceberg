@@ -141,13 +141,19 @@ impl LocalCatalog {
         Ok(latest)
     }
 
-    // Include existing ancestors so a retry also establishes any directory
-    // left visible by a previous failed sync or a concurrent creator.
     fn ensure_dir(&self, dir: &Path) -> Result<()> {
+        ensure!(dir.starts_with(&self.root), "directory outside table");
+        let mut missing = Vec::new();
+        for child in dir.ancestors() {
+            if child.try_exists()? {
+                break;
+            }
+            missing.push(child);
+        }
         fs::create_dir_all(dir)?;
-        for parent in dir.ancestors().skip(1) {
-            self.checkpoint(dir, "parent-sync")?;
-            File::open(parent)?.sync_all()?;
+        for child in missing {
+            self.checkpoint(child, "parent-sync")?;
+            File::open(child.parent().context("missing parent")?)?.sync_all()?;
         }
         Ok(())
     }

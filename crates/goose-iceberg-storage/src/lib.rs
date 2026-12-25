@@ -14,6 +14,8 @@
 
 //! Synchronous, table-scoped immutable storage. Pass absolute locations to all
 //! operations. Remote keys are opaque, including percent signs and repeated slashes.
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -32,6 +34,7 @@ use goose_iceberg_spec::location::object_key;
 use opendal::ErrorKind;
 use opendal::Operator;
 use opendal::options;
+use opendal::raw::OpDelete;
 use opendal::raw::OpWrite;
 use opendal::raw::Service;
 use opendal::raw::oio::Delete;
@@ -44,6 +47,7 @@ pub use opendal::services::S3 as S3Builder;
 use tokio::runtime::Builder;
 use tokio::runtime::Handle;
 use tokio::runtime::Runtime;
+use tokio::task::JoinSet;
 
 mod cpu;
 
@@ -59,26 +63,29 @@ pub trait StorageOps: ObjectIO {
 
 // One shared driver, independent of the engine's executor. Do not nest
 // block_on even when called from a current-thread runtime.
-fn wait<T: Send>(task: impl Future<Output = Result<T>> + Send) -> Result<T> {
+fn runtime() -> Result<&'static Runtime> {
     static RT: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
         Builder::new_multi_thread()
             .worker_threads(cpu::workers())
             .enable_all()
             .build()
     });
-    let rt = RT.as_ref().context("storage runtime")?;
-    if Handle::try_current().is_ok() {
-        std::thread::scope(|s| {
-            s.spawn(|| rt.block_on(task))
-                .join()
-                .map_err(|_| anyhow::anyhow!("storage worker panicked"))?
-        })
-    } else {
-        rt.block_on(task)
-    }
+    RT.as_ref().context("storage runtime")
+}
+
+fn io_concurrency() -> usize {
+    static LIMIT: LazyLock<usize> = LazyLock::new(|| (cpu::workers() * 4).clamp(8, 64));
+    *LIMIT
+}
+
+async fn read_key(op: Operator, key: String) -> Result<Vec<u8>> {
+    let reader = op.service().read(op.context(), &key, Default::default())?;
+    let (_, mut stream) = reader.open(Default::default()).await?;
+    Ok(stream.read_all().await?.to_vec())
 }
 
 pub struct OpendalObjectIO {
+    rt: &'static Runtime,
     op: Operator,
     // For remote stores keep the prefix in the key, never in OpenDAL's normalized root.
     authority: String,
@@ -100,6 +107,25 @@ fn validate_key(key: &str) -> Result<()> {
 }
 
 impl OpendalObjectIO {
+    fn wait_owned<F, T>(&self, fut: F) -> T
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        if Handle::try_current().is_err() {
+            return self.rt.block_on(fut);
+        }
+        let task = self.rt.spawn(fut);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.rt.spawn(async move {
+            let _ = tx.send(task.await);
+        });
+        match rx.recv().expect("storage runtime stopped") {
+            Ok(value) => value,
+            Err(err) => std::panic::resume_unwind(err.into_panic()),
+        }
+    }
+
     /// Create a fresh hermetic memory store scoped to a memory:// or s3:// URI.
     pub fn memory(root: &str) -> Result<Self> {
         Self::remote(root, None)
@@ -134,6 +160,7 @@ impl OpendalObjectIO {
             Operator::new(services::Memory::default())?
         };
         Ok(Self {
+            rt: runtime()?,
             op,
             authority: format!("{scheme}://{bucket}/"),
             prefix: prefix.strip_suffix('/').unwrap_or(prefix).into(),
@@ -146,6 +173,7 @@ impl OpendalObjectIO {
         let path = object_key(local.location())?;
         let op = Operator::new(services::Fs::default().root(&path))?;
         Ok(Self {
+            rt: runtime()?,
             op,
             authority: format!("{}/", path.trim_end_matches('/')),
             prefix: String::new(),
@@ -200,11 +228,11 @@ impl OpendalObjectIO {
 
     fn stat(&self, path: &str) -> Result<Option<u64>> {
         let key = self.key(path)?;
-        wait(async {
-            match self
-                .op
+        let op = self.op.clone();
+        self.wait_owned(async move {
+            match op
                 .service()
-                .stat(self.op.context(), &key, Default::default())
+                .stat(op.context(), &key, Default::default())
                 .await
             {
                 Ok(r) => {
@@ -258,13 +286,42 @@ impl ObjectIO for OpendalObjectIO {
 
     fn get(&self, path: &str) -> Result<Vec<u8>> {
         let key = self.key(path)?;
-        wait(async {
-            let reader = self
-                .op
-                .service()
-                .read(self.op.context(), &key, Default::default())?;
-            let (_, mut stream) = reader.open(Default::default()).await?;
-            Ok(stream.read_all().await?.to_vec())
+        self.wait_owned(read_key(self.op.clone(), key))
+    }
+
+    fn get_many(&self, paths: &[&str]) -> Result<Vec<Vec<u8>>> {
+        let mut groups = BTreeMap::<String, Vec<usize>>::new();
+        for (index, path) in paths.iter().enumerate() {
+            groups.entry(self.key(path)?).or_default().push(index);
+        }
+        let op = self.op.clone();
+        let mut results = vec![Vec::new(); paths.len()];
+        self.wait_owned(async move {
+            let mut jobs = JoinSet::new();
+            let limit = io_concurrency();
+            let mut pending = groups.into_iter();
+            loop {
+                while jobs.len() < limit {
+                    let Some((key, indices)) = pending.next() else {
+                        break;
+                    };
+                    let read = read_key(op.clone(), key);
+                    jobs.spawn(async move { (indices, read.await) });
+                }
+                let Some(job) = jobs.join_next().await else {
+                    break;
+                };
+                let (indices, bytes) = match job {
+                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                    result => result?,
+                };
+                let bytes = bytes?;
+                for &index in &indices[1..] {
+                    results[index] = bytes.clone();
+                }
+                results[indices[0]] = bytes;
+            }
+            Ok(results)
         })
     }
     fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
@@ -294,8 +351,9 @@ impl StorageOps for OpendalObjectIO {
                 Err(e) => Err(e.into()),
             };
         }
-        wait(async {
-            let mut d = self.op.service().delete(self.op.context())?;
+        let op = self.op.clone();
+        self.wait_owned(async move {
+            let mut d = op.service().delete(op.context())?;
             d.delete(&key, Default::default()).await?;
             d.close().await?;
             Ok(())
@@ -306,27 +364,32 @@ impl StorageOps for OpendalObjectIO {
         let mut paths = if let Some(local) = &self.local {
             self.list_local(local, &key)?
         } else {
-            wait(async {
+            let authority = self.authority.clone();
+            let op = self.op.clone();
+            self.wait_owned(async move {
                 let opts = options::ListOptions {
                     recursive: true,
                     ..Default::default()
                 };
-                let mut lister = self.op.service().list(
-                    self.op.context(),
+                let mut lister = op.service().list(
+                    op.context(),
                     if key.is_empty() { "/" } else { &key },
                     opts.into(),
                 )?;
                 let mut paths = Vec::new();
                 while let Some(entry) = lister.next().await? {
                     if !entry.mode().is_dir() && entry.path().starts_with(&key) {
-                        let path = format!("{}{}", self.authority, entry.path());
-                        self.validate_object_path(&path)?;
+                        let path = format!("{}{}", authority, entry.path());
+
                         paths.push(path);
                     }
                 }
-                Ok(paths)
+                anyhow::Ok(paths)
             })?
         };
+        for path in &paths {
+            self.validate_object_path(path)?;
+        }
         paths.sort();
         Ok(paths)
     }
@@ -345,13 +408,11 @@ impl StorageOps for OpendalObjectIO {
             ..Default::default()
         };
         let (args, _) = OpWrite::from_options(&cap, opts)?;
-        let created = wait(async {
-            let body = opendal::Buffer::from(bytes.to_vec());
+        let body = opendal::Buffer::from(bytes.to_vec());
+        let op = self.op.clone();
+        let created = self.wait_owned(async move {
             let attempt = async || {
-                let mut writer = self
-                    .op
-                    .service()
-                    .write(self.op.context(), &key, args.clone())?;
+                let mut writer = op.service().write(op.context(), &key, args.clone())?;
                 writer.write(body.clone()).await?;
                 writer.close().await
             };
@@ -367,7 +428,7 @@ impl StorageOps for OpendalObjectIO {
                 result = attempt().await;
             }
             match result {
-                Ok(_) => Ok(true),
+                Ok(_) => anyhow::Ok(true),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -387,17 +448,27 @@ impl StorageOps for OpendalObjectIO {
 }
 
 impl CasObjectStore for OpendalObjectIO {
+    fn exists(&self, path: &str) -> Result<bool, goose_iceberg_catalog::S3CasError> {
+        let rel = self.key(path)?;
+        // Use raw stat for opaque keys that Operator::exists would normalize.
+        if rel.trim() != rel || rel.contains("//") {
+            return StorageOps::exists(self, path).map_err(Into::into);
+        }
+        let op = self.op.clone();
+        Ok(self
+            .wait_owned(async move { op.exists(&rel).await })
+            .map_err(anyhow::Error::from)?)
+    }
+
     fn get_with_etag(&self, path: &str) -> Result<Option<VersionedObject>> {
         let key = self.key(path)?;
         ensure!(
             self.local.is_none(),
             "conditional ETag reads require an object store backend"
         );
-        wait(async {
-            let reader = self
-                .op
-                .service()
-                .read(self.op.context(), &key, Default::default())?;
+        let op = self.op.clone();
+        self.wait_owned(async move {
+            let reader = op.service().read(op.context(), &key, Default::default())?;
             match reader.open(Default::default()).await {
                 Ok((rp, mut stream)) => {
                     let etag = rp
@@ -434,9 +505,10 @@ impl CasObjectStore for OpendalObjectIO {
             ..Default::default()
         };
         let (args, _) = OpWrite::from_options(&cap, opts)?;
-        wait(async {
-            let body = opendal::Buffer::from(bytes.to_vec());
-            let mut writer = self.op.service().write(self.op.context(), &key, args)?;
+        let body = opendal::Buffer::from(bytes.to_vec());
+        let op = self.op.clone();
+        self.wait_owned(async move {
+            let mut writer = op.service().write(op.context(), &key, args)?;
             writer.write(body).await?;
             match writer.close().await {
                 Ok(meta) => {
@@ -484,9 +556,10 @@ impl CasObjectStore for OpendalObjectIO {
             ..Default::default()
         };
         let (args, _) = OpWrite::from_options(&cap, opts)?;
-        wait(async {
-            let body = opendal::Buffer::from(bytes.to_vec());
-            let mut writer = self.op.service().write(self.op.context(), &key, args)?;
+        let body = opendal::Buffer::from(bytes.to_vec());
+        let op = self.op.clone();
+        self.wait_owned(async move {
+            let mut writer = op.service().write(op.context(), &key, args)?;
             writer.write(body).await?;
             match writer.close().await {
                 Ok(meta) => {
@@ -514,6 +587,137 @@ impl CasObjectStore for OpendalObjectIO {
         StorageOps::delete(self, path)
     }
 
+    fn delete_many(&self, keys: &[String]) -> Result<(), goose_iceberg_catalog::S3CasError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut unique = BTreeSet::new();
+        for path in keys {
+            let key = self
+                .key(path)
+                .map_err(goose_iceberg_catalog::S3CasError::from)?;
+            if self.local.is_some()
+                && (key.eq_ignore_ascii_case("metadata/.commit.lock")
+                    || key.eq_ignore_ascii_case("metadata/version-hint.text"))
+            {
+                return Err(goose_iceberg_catalog::S3CasError::Operation(
+                    "catalog-owned path".into(),
+                ));
+            }
+            unique.insert(key);
+        }
+        if self.local.is_some() {
+            for key in unique {
+                match std::fs::remove_file(Path::new(&self.authority).join(&key)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(goose_iceberg_catalog::S3CasError::from(
+                            anyhow::Error::from(e),
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let batch_size = self
+            .op
+            .info()
+            .capability()
+            .delete_max_size
+            .unwrap_or(1)
+            .max(1);
+        let all_keys: Vec<String> = unique.into_iter().collect();
+        let chunks: Vec<Vec<String>> = all_keys
+            .chunks(batch_size)
+            .map(<[String]>::to_vec)
+            .collect();
+        let op = self.op.clone();
+        self.wait_owned(async move {
+            let mut jobs = JoinSet::new();
+            let limit = io_concurrency();
+            let mut pending = chunks.into_iter();
+            loop {
+                while jobs.len() < limit {
+                    let Some(chunk) = pending.next() else {
+                        break;
+                    };
+                    let op = op.clone();
+                    jobs.spawn(async move {
+                        let mut d = op.service().delete(op.context())?;
+                        for key in chunk {
+                            d.delete(&key, Default::default()).await?;
+                        }
+                        d.close().await?;
+                        anyhow::Ok(())
+                    });
+                }
+                let Some(job) = jobs.join_next().await else {
+                    break;
+                };
+                match job {
+                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                    result => result??,
+                }
+            }
+            anyhow::Ok(())
+        })
+        .map_err(goose_iceberg_catalog::S3CasError::from)
+    }
+
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite> {
+        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+        let key = self.key(path)?;
+        ensure!(
+            self.local.is_none(),
+            "conditional ETag deletes require an object store backend"
+        );
+        let cap = self.op.info().capability();
+        if cap.delete_with_if_match {
+            let opts = options::DeleteOptions {
+                if_match: Some(expected_etag.to_owned()),
+                ..Default::default()
+            };
+            let args = OpDelete::from_options(&cap, opts)?;
+            let op = self.op.clone();
+            let etag = expected_etag.to_owned();
+            let native = self.wait_owned(async move {
+                let mut d = op.service().delete(op.context())?;
+                let result = match d.delete(&key, args).await {
+                    Ok(()) => d.close().await,
+                    Err(err) => Err(err),
+                };
+                match result {
+                    Ok(()) => Ok(Some(ConditionalWrite::Written { etag })),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConditionNotMatch
+                                | ErrorKind::Conflict
+                                | ErrorKind::NotFound
+                        ) =>
+                    {
+                        Ok(Some(ConditionalWrite::PreconditionFailed))
+                    }
+                    Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
+                    Err(e) => Err(anyhow::Error::from(e)),
+                }
+            })?;
+            if let Some(result) = native {
+                return Ok(result);
+            }
+        }
+        match self.get_with_etag(path)? {
+            Some(obj) if obj.etag == expected_etag => {
+                StorageOps::delete(self, path)?;
+                Ok(ConditionalWrite::Written {
+                    etag: expected_etag.to_owned(),
+                })
+            }
+            _ => Ok(ConditionalWrite::PreconditionFailed),
+        }
+    }
+
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         StorageOps::list_prefix(self, prefix)
     }
@@ -533,5 +737,43 @@ fn remote_identity_is_lexical() -> Result<()> {
     ] {
         assert!(io.key(path).is_err());
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn ordered_batch_in_current_thread_runtime() -> Result<()> {
+    let io = MemoryObjectIO::memory("memory://bucket")?;
+    let paths: Vec<_> = (0..70).map(|i| format!("memory://bucket/{i}")).collect();
+    for (i, path) in paths.iter().enumerate() {
+        io.put(path, &[i as u8])?;
+    }
+    let keys: Vec<_> = paths
+        .iter()
+        .rev()
+        .chain(&paths)
+        .map(String::as_str)
+        .collect();
+    let runtime = Builder::new_current_thread().build()?;
+    let _guard = runtime.enter();
+    let results = io.get_many(&keys)?;
+    assert_eq!(
+        results,
+        (0..70)
+            .rev()
+            .chain(0..70)
+            .map(|i| vec![i])
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        io.get_many(&[&paths[0], "memory://bucket/missing"])
+            .is_err()
+    );
+    assert!(CasObjectStore::exists(&io, &paths[0])?);
+    assert!(!CasObjectStore::exists(&io, "memory://bucket/missing")?);
+    let mut to_delete = paths.clone();
+    to_delete.push("memory://bucket/missing".into());
+    CasObjectStore::delete_many(&io, &to_delete)?;
+    assert!(StorageOps::list_prefix(&io, "memory://bucket")?.is_empty());
     Ok(())
 }

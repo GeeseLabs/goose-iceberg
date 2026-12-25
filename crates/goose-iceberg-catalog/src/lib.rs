@@ -47,6 +47,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use goose_iceberg_spec::Entry;
@@ -54,11 +55,48 @@ use goose_iceberg_spec::Snapshot;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::location::object_key;
 use goose_iceberg_spec::manifest;
+use goose_iceberg_spec::manifest::ManifestFile;
 
+#[path = "ownership.rs"]
+mod fence;
 pub mod governance;
 #[cfg(any(feature = "rest", feature = "s3-tables"))]
 mod http;
-pub mod ownership;
+/// Ownership checks and publication options.
+pub mod ownership {
+    pub use crate::fence::*;
+
+    /// Options for managed writes and validation of immutable snapshot history.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct CommitOptions {
+        pub write_origin: WriteOrigin,
+        pub strict_history_validation: bool,
+    }
+
+    impl CommitOptions {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn with_write_origin(mut self, origin: WriteOrigin) -> Self {
+            self.write_origin = origin;
+            self
+        }
+
+        /// Re-read the full history, including retained data files, to detect
+        /// reuse of historical paths or corruption of previously published objects.
+        pub fn with_strict_history_validation(mut self, strict: bool) -> Self {
+            self.strict_history_validation = strict;
+            self
+        }
+    }
+
+    impl From<crate::fence::CommitOptions> for CommitOptions {
+        fn from(options: crate::fence::CommitOptions) -> Self {
+            Self::new().with_write_origin(options.write_origin)
+        }
+    }
+}
 pub use ownership::CatalogError;
 pub use ownership::CommitOptions;
 pub use ownership::MANAGED_BY_GOOSEFLOW;
@@ -103,9 +141,27 @@ pub trait ObjectIO: Send + Sync {
         Ok(())
     }
     fn get(&self, path: &str) -> Result<Vec<u8>>;
+    /// Read objects in input order, including repeated paths.
+    fn get_many(&self, paths: &[&str]) -> Result<Vec<Vec<u8>>> {
+        paths.iter().map(|p| self.get(p)).collect()
+    }
+    /// Canonical identity used for deduplicating immutable objects.
+    fn object_key(&self, path: &str) -> Result<String> {
+        object_key(path)
+    }
     /// Never replace an existing object with different bytes.
     fn put(&self, path: &str, bytes: &[u8]) -> Result<()>;
 }
+/// A version and its publication operation, kept together for one CAS attempt.
+pub struct CommitBase<'a> {
+    version: String,
+    metadata: TableMetadata,
+    publish: Box<Publish<'a>>,
+}
+
+type Publish<'a> =
+    dyn FnOnce(&str, &TableMetadata, &TableMetadata, &CommitOptions) -> Result<String> + 'a;
+
 pub trait Catalog: ObjectIO {
     fn location(&self) -> &str;
     /// Human-readable table identifier used in diagnostics and ownership-fence errors.
@@ -116,6 +172,29 @@ pub trait Catalog: ObjectIO {
         Ok(self.location() == other)
     }
     fn load(&self) -> Result<Option<(String, Vec<u8>)>>;
+    /// Whether an update must recheck its version after building the new metadata.
+    fn revalidate_before_commit(&self) -> bool {
+        false
+    }
+    /// Retain any adapter-specific state needed to publish against this version.
+    fn load_for_commit(&self) -> Result<Option<CommitBase<'_>>> {
+        self.load()?
+            .map(|(version, bytes)| {
+                Ok(CommitBase {
+                    version,
+                    metadata: TableMetadata::parse(&bytes)?,
+                    publish: Box::new(|version, _, next, options| {
+                        self.compare_and_swap_with_options(
+                            Some(version),
+                            &next.to_bytes()?,
+                            options,
+                        )
+                    }),
+                })
+            })
+            .transpose()
+    }
+
     /// Default [`WriteOrigin`] used by [`commit`] and [`update`] when no
     /// explicit [`CommitOptions`] are provided.
     fn default_write_origin(&self) -> WriteOrigin {
@@ -149,38 +228,102 @@ pub fn entries(
     table: &TableMetadata,
     snapshot: &Snapshot,
 ) -> Result<Vec<Entry>> {
-    Ok(load_snapshot(io, table, snapshot)?.1.entries)
+    let mut lists = Lists::default();
+    lists.load(io, [snapshot])?;
+    let list = lists.get(snapshot);
+    let objects = fetch(io, list.iter().map(|m| m.manifest_path.as_str()))?;
+    let decoded = decode(io, table, snapshot, list, &objects)?;
+    Ok(decoded.entries)
 }
 
-fn load_snapshot(
+type Objects = BTreeMap<String, Vec<u8>>;
+
+fn fetch<'a>(io: &dyn ObjectIO, paths: impl IntoIterator<Item = &'a str>) -> Result<Objects> {
+    let mut unique = BTreeMap::new();
+    for path in paths {
+        io.validate_object_path(path)?;
+        unique.entry(io.object_key(path)?).or_insert(path);
+    }
+    if unique.is_empty() {
+        return Ok(Objects::new());
+    }
+    let values = io.get_many(&unique.values().copied().collect::<Vec<_>>())?;
+    ensure!(values.len() == unique.len(), "incomplete object batch");
+    Ok(unique.into_keys().zip(values).collect())
+}
+
+#[derive(Default)]
+struct Lists {
+    by_id: BTreeMap<i64, String>,
+    decoded: BTreeMap<String, (Vec<u8>, Vec<ManifestFile>)>,
+}
+
+impl Lists {
+    fn load<'a>(
+        &mut self,
+        io: &dyn ObjectIO,
+        snapshots: impl IntoIterator<Item = &'a Snapshot>,
+    ) -> Result<()> {
+        let mut pending = BTreeMap::new();
+        for s in snapshots {
+            if !self.by_id.contains_key(&s.snapshot_id) {
+                pending.insert(s.snapshot_id, (s, io.object_key(&s.manifest_list)?));
+            }
+        }
+        let mut objects = fetch(
+            io,
+            pending
+                .values()
+                .filter(|(_, key)| !self.decoded.contains_key(key))
+                .map(|(s, _)| s.manifest_list.as_str()),
+        )?;
+        for (id, (s, key)) in pending {
+            if let Some((bytes, list)) = self.decoded.get(&key) {
+                io.validate_object_path(&s.manifest_list)?;
+                manifest::validate_shared_list(s, bytes, list)?;
+            } else {
+                let bytes = objects.remove(&key).context("missing manifest list")?;
+                let list = manifest::decode_list(s, &bytes)?;
+                self.decoded.insert(key.clone(), (bytes, list));
+            }
+            self.by_id.insert(id, key);
+        }
+        Ok(())
+    }
+
+    fn get(&self, snapshot: &Snapshot) -> &[ManifestFile] {
+        &self.decoded[&self.by_id[&snapshot.snapshot_id]].1
+    }
+}
+
+fn decode(
     io: &dyn ObjectIO,
     table: &TableMetadata,
     snapshot: &Snapshot,
-) -> Result<(Vec<manifest::ManifestFile>, manifest::DecodedSnapshot)> {
-    io.validate_object_path(&snapshot.manifest_list)?;
-    let list = io.get(&snapshot.manifest_list)?;
-    let mut objects = BTreeMap::new();
-    let manifests = manifest::decode_list(snapshot, &list)?;
-    for m in &manifests {
-        io.validate_object_path(&m.manifest_path)?;
-        let data = io.get(&m.manifest_path)?;
-        ensure!(
-            data.len() as u64 == m.manifest_length,
-            "wrong manifest length"
-        );
-        objects.insert(m.manifest_path.clone(), data);
-    }
-    let decoded = manifest::decode_with_writers(table, snapshot, &list, &objects)?;
+    list: &[ManifestFile],
+    objects: &Objects,
+) -> Result<manifest::DecodedSnapshot> {
+    let decoded = manifest::decode_predecoded(table, snapshot, list, |path| {
+        Ok(objects
+            .get(&io.object_key(path)?)
+            .context("missing manifest")?)
+    })?;
+    let mut paths = BTreeSet::new();
     for entry in &decoded.entries {
         io.validate_object_path(&entry.path)?;
+        ensure!(
+            paths.insert((io.object_key(&entry.path)?, entry.offset)),
+            "duplicate live file"
+        );
         if let Some(target) = &entry.reference {
             io.validate_object_path(target)?;
         }
     }
-    Ok((manifests, decoded))
+    Ok(decoded)
 }
 
-fn validate_ids(prior: &TableMetadata, next: &TableMetadata) -> Result<()> {
+fn validate_ids(prior: &TableMetadata, next: &TableMetadata) -> Result<bool> {
+    let mut retained = true;
     for cursor in ["last-column-id", "last-partition-id"] {
         ensure!(
             next.json()[cursor].as_u64() >= prior.json()[cursor].as_u64(),
@@ -194,7 +337,7 @@ fn validate_ids(prior: &TableMetadata, next: &TableMetadata) -> Result<()> {
         ("partition-specs", "spec-id"),
         ("snapshots", "snapshot-id"),
     ] {
-        let old: BTreeMap<_, _> = prior.json()[list]
+        let mut old: BTreeMap<_, _> = prior.json()[list]
             .as_array()
             .into_iter()
             .flatten()
@@ -203,10 +346,11 @@ fn validate_ids(prior: &TableMetadata, next: &TableMetadata) -> Result<()> {
         for item in next.json()[list].as_array().into_iter().flatten() {
             let id = item[key].as_u64().unwrap();
             ensure!(
-                old.get(&id).is_none_or(|previous| *previous == item),
+                old.remove(&id).is_none_or(|previous| previous == item),
                 "incompatible reuse of {key} {id}"
             );
         }
+        retained &= list == "snapshots" || old.is_empty();
     }
 
     let last = prior.json()["last-partition-id"].as_u64().unwrap();
@@ -233,7 +377,7 @@ fn validate_ids(prior: &TableMetadata, next: &TableMetadata) -> Result<()> {
             field.0
         );
     }
-    Ok(())
+    Ok(retained)
 }
 
 /// A v2 file can survive a manifest rewrite and the expiration of its
@@ -300,10 +444,96 @@ impl PositionHistory {
     }
 }
 
+fn no_field_drops(table: &TableMetadata) -> bool {
+    use serde_json::Value;
+    fn collect(value: &Value, ids: &mut BTreeSet<i64>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    if matches!(key.as_str(), "id" | "element-id" | "key-id" | "value-id")
+                        && let Some(id) = field.as_i64()
+                    {
+                        ids.insert(id);
+                    }
+                    if matches!(
+                        key.as_str(),
+                        "fields" | "type" | "element" | "key" | "value"
+                    ) {
+                        collect(field, ids);
+                    }
+                }
+            }
+            Value::Array(fields) => fields.iter().for_each(|field| collect(field, ids)),
+            _ => {}
+        }
+    }
+    let schemas = table.json()["schemas"].as_array().unwrap();
+    if schemas.len() == 1 {
+        return true;
+    }
+    let mut ordered: Vec<_> = schemas.iter().collect();
+    ordered.sort_unstable_by_key(|s| s["schema-id"].as_i64());
+    let mut earlier = BTreeSet::new();
+    ordered.into_iter().all(|schema| {
+        let mut ids = BTreeSet::new();
+        collect(schema, &mut ids);
+        let retained = earlier.is_subset(&ids);
+        earlier = ids;
+        retained
+    })
+}
+
+// Lists have unique canonical paths. Removing each match proves multiplicity
+// and comparing the complete descriptor also checks inherited row assignments.
+fn additions(
+    io: &dyn ObjectIO,
+    parent: &[ManifestFile],
+    child: &[ManifestFile],
+    id: i64,
+) -> Result<Option<Vec<ManifestFile>>> {
+    let mut retained = BTreeMap::new();
+    for m in parent {
+        if retained
+            .insert(io.object_key(&m.manifest_path)?, m)
+            .is_some()
+        {
+            return Ok(None);
+        }
+    }
+    let mut seen_added = BTreeSet::new();
+    let mut added = Vec::new();
+    for m in child {
+        let key = io.object_key(&m.manifest_path)?;
+        if let Some(old) = retained.remove(&key) {
+            if old != m {
+                return Ok(None);
+            }
+        } else if m.added_snapshot_id == id
+            && m.existing_files_count == 0
+            && m.deleted_files_count == 0
+            && m.existing_rows_count == 0
+            && m.deleted_rows_count == 0
+            && seen_added.insert(key)
+        {
+            added.push(m.clone());
+        } else {
+            return Ok(None);
+        }
+    }
+    if !retained.is_empty() {
+        return Ok(None);
+    }
+    if added.iter().any(|m| m.content == 1) {
+        added.extend(parent.iter().filter(|m| m.content == 1).cloned());
+    }
+    Ok(Some(added))
+}
+
 fn validate_snapshots(
     io: &dyn ObjectIO,
     prior: Option<&TableMetadata>,
     next: &TableMetadata,
+    incremental: bool,
 ) -> Result<()> {
     let mut history = manifest::AllocationHistory::default();
     let mut positions = PositionHistory::default();
@@ -325,32 +555,99 @@ fn validate_snapshots(
             snapshots.push((s, next, false));
         }
     }
-    snapshots.sort_unstable_by_key(|(s, _, _)| s.sequence_number);
-    for (s, table, published) in snapshots {
-        // The union can expose a parent link that neither metadata version
-        // could check alone, for example an expired ID being reintroduced.
-        if let Some(parent) = s
-            .parent_snapshot_id
-            .and_then(|id| next.snapshots().get(&id))
-        {
+    let lookup = |id: i64| {
+        next.snapshots()
+            .get(&id)
+            .or_else(|| prior?.snapshots().get(&id))
+    };
+    for (s, _, _) in &snapshots {
+        if let Some(parent) = s.parent_snapshot_id.and_then(lookup) {
             ensure!(
                 parent.sequence_number < s.sequence_number,
                 "invalid parent sequence"
             );
         }
-        let (list, decoded) = load_snapshot(io, table, s)?;
-        history.observe_decoded(prior, s, &list, &decoded)?;
-        positions.observe(s, &list, &decoded.entries, published, next.format())?;
+    }
+    let mut lists = Lists::default();
+    let mut deltas = BTreeMap::new();
+    if let Some(p) = prior.filter(|p| incremental && manifest::retains_branch_heads(p, next)) {
+        let new: Vec<_> = snapshots
+            .iter()
+            .filter(|(_, _, published)| !published)
+            .map(|(s, _, _)| *s)
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        // Restrict Tier 2 incremental delta validation to single-snapshot commits;
+        // multi-snapshot commits fall back to Tier 1A deduplicated batch reads.
+        if new.len() == 1
+            && no_field_drops(p)
+            && no_field_drops(next)
+            && (p.json()["schemas"]
+                .as_array()
+                .is_some_and(|schemas| schemas.len() == 1)
+                || p.snapshots().values().all(|s| s.schema_id.is_some()))
+        {
+            let s = new[0];
+            if !s.summary.contains_key("gooseflow.manifests-crc32")
+                && let Some(parent) = s.parent_snapshot_id.and_then(lookup)
+            {
+                lists.load(io, [parent, s])?;
+                if let Some(delta) = additions(io, lists.get(parent), lists.get(s), s.snapshot_id)?
+                {
+                    deltas.insert(s.snapshot_id, delta);
+                    history.seed_writers(p);
+                    snapshots.retain(|(_, _, published)| !published);
+                }
+            }
+        }
+    }
+    snapshots.sort_unstable_by_key(|(s, _, _)| s.sequence_number);
+    lists.load(io, snapshots.iter().map(|(s, _, _)| *s))?;
+    let selected = |s: &Snapshot| {
+        deltas
+            .get(&s.snapshot_id)
+            .map_or_else(|| lists.get(s), Vec::as_slice)
+    };
+    let objects = fetch(
+        io,
+        snapshots
+            .iter()
+            .flat_map(|(s, _, _)| selected(s))
+            .map(|m| m.manifest_path.as_str()),
+    )?;
+    for (s, table, published) in snapshots {
+        let list = selected(s);
+        let decoded = decode(io, table, s, list, &objects)?;
+        if !deltas.is_empty() {
+            // Retained deletes have already passed publication checks. Seed
+            // their provenance before checking additions against them.
+            let split = list.partition_point(|m| m.added_snapshot_id == s.snapshot_id);
+            let count: usize = list[..split]
+                .iter()
+                .map(|m| m.added_files_count as usize)
+                .sum();
+            let (_, retained) = decoded.entries.split_at(count);
+            if !retained.is_empty() {
+                let parent = s.parent_snapshot_id.and_then(lookup).unwrap();
+                positions.observe(parent, &list[split..], retained, true, next.format())?;
+            }
+        }
+        history.observe_decoded(prior, s, list, &decoded)?;
+        positions.observe(s, list, &decoded.entries, published, next.format())?;
     }
     history.validate_writers(prior, next)
 }
 
-pub(crate) fn validate_transition(
+fn validate_transition_with_options(
     io: &dyn ObjectIO,
     prior: Option<&TableMetadata>,
     next: &TableMetadata,
+    options: &CommitOptions,
 ) -> Result<()> {
     next.validate_schema_transition(prior)?;
+    let mut incremental = false;
     if let Some(prior) = prior {
         ensure!(
             prior.json()["table-uuid"] == next.json()["table-uuid"]
@@ -358,7 +655,10 @@ pub(crate) fn validate_transition(
                 && prior.next_row_id() <= next.next_row_id(),
             "table identity or row cursor changed"
         );
-        validate_ids(prior, next)?;
+        incremental = validate_ids(prior, next)?
+            && !options.strict_history_validation
+            && prior.schema_id() == next.schema_id()
+            && prior.format() == next.format();
         let last = prior.json()["last-sequence-number"].as_u64().unwrap();
         ensure!(
             next.json()["last-sequence-number"].as_u64().unwrap() >= last,
@@ -385,7 +685,7 @@ pub(crate) fn validate_transition(
             }
         }
     }
-    validate_snapshots(io, prior, next)
+    validate_snapshots(io, prior, next, incremental)
 }
 
 /// Validate retained allocations on all branches before CAS. The version read here
@@ -416,24 +716,35 @@ pub fn commit_with_options(
         CommitRequirement::Create => None,
         CommitRequirement::Version(v) => Some(v),
     };
-    let loaded = catalog.load()?;
-    if loaded.as_ref().map(|(v, _)| v.as_str()) != expected {
+    let loaded = catalog.load_for_commit()?;
+    if loaded.as_ref().map(|base| base.version.as_str()) != expected {
         return Ok(CommitOutcome::Conflict);
     }
+    commit_loaded(catalog, loaded, next, options)
+}
+
+fn commit_loaded(
+    catalog: &dyn Catalog,
+    loaded: Option<CommitBase<'_>>,
+    next: &TableMetadata,
+    options: &CommitOptions,
+) -> Result<CommitOutcome> {
     ensure!(
         catalog.same_location(next.json()["location"].as_str().unwrap())?,
         "wrong table location"
     );
-    let prior = loaded
-        .map(|(_, bytes)| TableMetadata::parse(&bytes))
-        .transpose()?;
+    let prior = loaded.as_ref().map(|base| &base.metadata);
     let table_name = catalog.table_name();
-    if let Some(prior_meta) = prior.as_ref() {
+    if let Some(prior_meta) = prior {
         check_managed_table_write(&table_name, prior_meta, &options.write_origin)?;
     }
     check_managed_table_write(&table_name, next, &options.write_origin)?;
-    validate_transition(catalog, prior.as_ref(), next)?;
-    match catalog.compare_and_swap_with_options(expected, &next.to_bytes()?, options) {
+    validate_transition_with_options(catalog, prior, next, options)?;
+    let result = match loaded {
+        Some(base) => (base.publish)(&base.version, &base.metadata, next, options),
+        None => catalog.compare_and_swap_with_options(None, &next.to_bytes()?, options),
+    };
+    match result {
         Ok(version) => Ok(CommitOutcome::Published(version)),
         Err(e) if e.is::<Conflict>() => Ok(CommitOutcome::Conflict),
         Err(e) => Err(e),
@@ -462,18 +773,20 @@ pub fn update_with_options(
     mut build: impl FnMut(Option<&TableMetadata>) -> Result<TableMetadata>,
 ) -> Result<CommitOutcome> {
     for attempt in 0..=retries {
-        let loaded = catalog.load()?;
-        let prior = loaded
-            .as_ref()
-            .map(|(_, bytes)| TableMetadata::parse(bytes))
-            .transpose()?;
-        if let Some(prior_meta) = prior.as_ref() {
+        let loaded = catalog.load_for_commit()?;
+        let prior = loaded.as_ref().map(|base| &base.metadata);
+        if let Some(prior_meta) = prior {
             check_managed_table_write(&catalog.table_name(), prior_meta, &options.write_origin)?;
         }
-        let requirement = loaded.as_ref().map_or(CommitRequirement::Create, |(v, _)| {
-            CommitRequirement::Version(v)
-        });
-        let result = commit_with_options(catalog, requirement, &build(prior.as_ref())?, options)?;
+        let next = build(prior)?;
+        let result = if catalog.revalidate_before_commit() {
+            let requirement = loaded.as_ref().map_or(CommitRequirement::Create, |base| {
+                CommitRequirement::Version(&base.version)
+            });
+            commit_with_options(catalog, requirement, &next, options)?
+        } else {
+            commit_loaded(catalog, loaded, &next, options)?
+        };
         if result != CommitOutcome::Conflict || attempt == retries {
             return Ok(result);
         }
