@@ -1,6 +1,6 @@
 # goose-iceberg
 
-Shared Apache Iceberg v2/v3 Rust crates for GeeseLabs projects (`GooseDB`, `Postberg`, `GooseFlow`).
+Shared Apache Iceberg v2/v3 Rust crates for GeeseLabs projects ([GooseDB by GeeseLabs](https://goosedb.org), `Postberg`, `GooseFlow`).
 
 ## Architecture
 
