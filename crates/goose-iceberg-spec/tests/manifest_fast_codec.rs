@@ -144,3 +144,114 @@ fn raw_deflate_handles_empty_and_multi_block_manifests() -> Result<()> {
     assert_eq!(avro_reader.count(), 4097);
     Ok(())
 }
+
+/// G-Cliff-1 counterexample:
+/// `encode_list` previously rejected any manifest list whose uncompressed body exceeded 16 MiB
+/// (`list.0.len() <= 16 << 20`). Chunked Deflate encoding (4,096 records / 8 MiB per block) must
+/// encode and decode > 16 MiB uncompressed manifest lists cleanly.
+#[test]
+fn encode_list_chunked_deflate_exceeds_16_mib_uncompressed() -> Result<()> {
+    let snap = Snapshot {
+        snapshot_id: 1,
+        sequence_number: 1,
+        parent_snapshot_id: None,
+        timestamp_ms: 1,
+        schema_id: Some(0),
+        first_row_id: Some(0),
+        added_rows: Some(10_000),
+        summary: [("operation".into(), "append".into())].into(),
+        manifest_list: "s3://lake/t/metadata/list-big.avro".into(),
+    };
+    let pad = "x".repeat(2000);
+    // 10,000 manifests × ~2 KiB path ≈ 20 MiB uncompressed (> 16 MiB old hard cap) and > 4,096
+    // records (spans >= 3 Deflate blocks).
+    let manifests: Vec<ManifestFile> = (0..10_000u64)
+        .map(|i| ManifestFile {
+            manifest_path: format!("s3://lake/t/metadata/{pad}/m-{i:06}.avro"),
+            manifest_length: 1024,
+            partition_spec_id: 0,
+            content: 0,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: 1,
+            added_files_count: 1,
+            existing_files_count: 0,
+            deleted_files_count: 0,
+            added_rows_count: 1,
+            existing_rows_count: 0,
+            deleted_rows_count: 0,
+            first_row_id: Some(i),
+            partitions: None,
+            key_metadata: None,
+        })
+        .collect();
+    let marker = *b"list-chunked-ok!";
+    let bytes = encode_list(&snap, &manifests, marker)?;
+    assert!(bytes.windows(7).any(|w| w == b"deflate"));
+    let markers = bytes.windows(16).filter(|w| *w == marker).count();
+    assert!(
+        markers >= 4,
+        "expected >= 3 data blocks + header sync marker, got {markers}"
+    );
+
+    let decoded = decode_list(&snap, &bytes)?;
+    assert_eq!(decoded.len(), manifests.len());
+    assert_eq!(decoded[0], manifests[0]);
+    assert_eq!(decoded[9_999], manifests[9_999]);
+
+    let raw_decoded = raw::decode_manifest_list(&bytes)?;
+    assert_eq!(raw_decoded.len(), manifests.len());
+    assert_eq!(
+        raw_decoded[9_999].manifest_path,
+        manifests[9_999].manifest_path
+    );
+    assert_eq!(
+        apache_avro::Reader::new(&bytes[..])?.count(),
+        manifests.len()
+    );
+
+    // Empty manifest list emits 0 data blocks and round-trips through all 3 decoders.
+    let empty_snap = Snapshot {
+        added_rows: Some(0),
+        ..snap.clone()
+    };
+    let empty_bytes = encode_list(&empty_snap, &[], marker)?;
+    assert_eq!(empty_bytes.windows(16).filter(|w| *w == marker).count(), 1);
+    assert!(decode_list(&empty_snap, &empty_bytes)?.is_empty());
+    assert!(raw::decode_manifest_list(&empty_bytes)?.is_empty());
+    assert_eq!(apache_avro::Reader::new(&empty_bytes[..])?.count(), 0);
+
+    // Exact 4,096 record-count boundary (short paths, total well under 8 MiB) produces exactly
+    // 1 data block (+ 1 header marker = 2 markers, no empty trailing block), including optional
+    // `partitions` and `key_metadata`, plus CRC32.
+    let mut boundary: Vec<ManifestFile> = (0..4096u64)
+        .map(|i| ManifestFile {
+            manifest_path: format!("s3://lake/t/metadata/m-{i:06}.avro"),
+            ..manifests[i as usize].clone()
+        })
+        .collect();
+    boundary[0].partitions = Some(vec![PartitionFieldSummary {
+        contains_null: false,
+        contains_nan: Some(false),
+        lower_bound: Some(vec![1]),
+        upper_bound: Some(vec![2]),
+    }]);
+    boundary[4095].key_metadata = Some(vec![0xAB, 0xCD]);
+    let mut b_snap = Snapshot {
+        added_rows: Some(4096),
+        ..snap
+    };
+    let b_bytes = encode_list(&b_snap, &boundary, marker)?;
+    assert_eq!(
+        b_bytes.windows(16).filter(|w| *w == marker).count(),
+        2,
+        "exact 4,096 boundary must emit exactly 1 data block with no empty trailing block"
+    );
+    b_snap.summary.insert(
+        "gooseflow.manifest-crc32".into(),
+        crc32fast::hash(&b_bytes).to_string(),
+    );
+    assert_eq!(encode_list(&b_snap, &boundary, marker)?, b_bytes);
+    assert_eq!(decode_list(&b_snap, &b_bytes)?, boundary);
+    Ok(())
+}

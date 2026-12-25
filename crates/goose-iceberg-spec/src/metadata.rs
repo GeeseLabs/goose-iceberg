@@ -594,7 +594,7 @@ impl TableMetadata {
         Ok(())
     }
 
-    pub(crate) fn branch_heads(&self) -> BTreeSet<i64> {
+    pub fn branch_heads(&self) -> BTreeSet<i64> {
         let mut heads: BTreeSet<_> = self.current.into_iter().collect();
         if let Some(refs) = self.json()["refs"].as_object() {
             for r in refs.values().filter(|r| r["type"] == "branch") {
