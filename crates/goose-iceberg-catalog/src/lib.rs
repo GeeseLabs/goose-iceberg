@@ -484,6 +484,14 @@ fn additions(
     if !retained.is_empty() {
         return Ok(None);
     }
+    // Never skip live data manifests when adding new data manifests (`content == 0`):
+    // skipping `M_cur` would miss duplicate live file paths across `parent` and `child`
+    // (`Fast != Strict`), risking publication of an unreadable snapshot. Fall through to
+    // Tier 2b (`O(M_cur + ΔM)`). Only empty commits and pure delete-manifest additions
+    // (`content == 1`, which still load all retained delete manifests) stay on this fast path.
+    if added.iter().any(|m| m.content == 0) {
+        return Ok(None);
+    }
     if added.iter().any(|m| m.content == 1) {
         added.extend(parent.iter().filter(|m| m.content == 1).cloned());
     }
@@ -589,8 +597,8 @@ fn validate_snapshots(
                     && let Some(delta) =
                         additions(io, lists.get(parent), lists.get(s), s.snapshot_id)?
                 {
-                    // Tier 2a (O(ΔM)): pure append / DV addition — read only new manifests
-                    // (plus retained delete manifests when adding deletes).
+                    // Tier 2a (O(ΔM)): empty snapshot or pure delete/DV manifest addition —
+                    // read only new delete manifests plus all retained delete manifests.
                     history.seed_writers(p);
                     deltas.insert(s.snapshot_id, delta);
                     snapshots.retain(|(_, _, published)| !published);
@@ -600,9 +608,9 @@ fn validate_snapshots(
                     lists.get(s),
                     s.snapshot_id,
                 )? {
-                    // Tier 2b (O(M_cur + ΔM)): manifest merge / compaction / DML / rewrite —
-                    // validate `s` strictly against published branch head(s) without
-                    // rescanning historical snapshots S_1..S_{S-2}.
+                    // Tier 2b (O(M_cur + ΔM)): data append / manifest merge / compaction /
+                    // DML / rewrite — validate `s` strictly against published branch head(s)
+                    // without rescanning historical snapshots S_1..S_{S-2}.
                     history.seed_writers(p);
                     tier2b_skipped_ancestors = p.snapshots().len() > heads.len();
                     snapshots.retain(|(snap, _, _)| {

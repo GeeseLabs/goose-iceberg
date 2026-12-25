@@ -220,11 +220,15 @@ fn append_expire_and_retention_read_budgets() -> Result<()> {
     let mut f = Fixture::new(24)?;
     let next = f.stage(25, "25", "append")?;
     f.commit(&next)?;
-    assert_eq!(f.io.batches(), [2, 1]);
-    assert_eq!(
-        f.io.reads(),
-        ["list-24", "list-25", "m-25"].map(|p| format!("{ROOT}/{p}"))
-    );
+    // Data append validates against current live manifests (`O(M_cur + ΔM)`): 2 manifest lists
+    // (`list-24`, `list-25`) + 25 live manifests (`m-1..m-25`), never rescanning `list-1..list-23`.
+    assert_eq!(f.io.batches(), [2, 25]);
+    let app_reads = f.io.reads();
+    assert_eq!(app_reads.len(), 27);
+    assert!(app_reads.contains(&format!("{ROOT}/list-24")));
+    assert!(app_reads.contains(&format!("{ROOT}/list-25")));
+    assert!(app_reads.contains(&format!("{ROOT}/m-25")));
+    assert!(!app_reads.contains(&format!("{ROOT}/list-1")));
     let policy = RetentionPolicy {
         min_snapshots_to_keep: 1,
         max_snapshot_age_ms: 0,
@@ -433,7 +437,8 @@ fn empty_append_multi_manifest_multi_snapshot_and_purge_batch() -> Result<()> {
     )?;
     let next = t.with_snapshot(&snap_ok)?;
     f.commit(&next)?;
-    assert_eq!(f.io.reads().len(), 4);
+    // 2 manifest lists + 6 live manifests + 2 added manifests = 10 GETs (`O(M_cur + ΔM)`).
+    assert_eq!(f.io.reads().len(), 10);
 
     // 3. Chained multi-snapshot commit (new.len() == 2) falls back to Tier 1A safely.
     let mut f2 = Fixture::new(2)?;
@@ -708,14 +713,57 @@ fn post_drop_column_append_merge_and_compaction_stay_o_mcur_plus_delta() -> Resu
 
     let (app_20, merge_20) = measure_rewrite_reads(20)?;
     let (app_40, merge_40) = measure_rewrite_reads(40)?;
-    assert_eq!(app_20, 3, "post-DROP COLUMN append must take 3 GETs");
-    assert_eq!(app_40, 3, "post-DROP COLUMN append must be O(1) wrt S");
+    // Data append reads ONLY 2 manifest lists + 4 live parent manifests + 1 added manifest = 7 GETs
+    // regardless of whether history has S = 20 or S = 40 snapshots (α̂ = 0.0)!
+    assert_eq!(
+        app_20, 7,
+        "post-DROP COLUMN append at S=20 must take 7 GETs"
+    );
+    assert_eq!(
+        app_40, 7,
+        "post-DROP COLUMN append at S=40 must stay O(M_cur + ΔM) = 7 GETs (α̂ = 0.0)"
+    );
     // Merge reads ONLY 2 manifest lists + 5 parent manifests + 1 merged manifest = 8 GETs
     // regardless of whether history has S = 20 or S = 40 snapshots!
     assert_eq!(merge_20, 8, "merge at S=20 must be O(M_cur + ΔM) = 8 GETs");
     assert_eq!(
         merge_40, 8,
         "merge at S=40 must be O(M_cur + ΔM) = 8 GETs (α̂ = 0.0)"
+    );
+    Ok(())
+}
+
+/// Round-3 circuit-breaker regression: appending a new `content == 0` data manifest `m2` that
+/// re-adds a live path `"/data/1"` already present in retained `m1` MUST be rejected identically
+/// under both default incremental validation (`strict = false`) and full-history validation
+/// (`strict = true`), preventing publication of an unreadable snapshot.
+#[test]
+fn duplicate_append_is_rejected_in_both_modes() -> Result<()> {
+    let mut f = Fixture::new(1)?;
+    let next_dup = f.stage(2, "1", "append")?;
+
+    let slow_io = Arc::new(Store {
+        files: Mutex::new(f.io.files.lock().unwrap().clone()),
+        ..Store::default()
+    });
+    let slow_cat = S3CasCatalog::new("s3://lake", slow_io)?;
+    let fast_err = f
+        .catalog
+        .commit_table_from_loaded(&f.head.ident, &f.head, &next_dup, &CommitOptions::default())
+        .unwrap_err()
+        .to_string();
+    let slow_err = slow_cat
+        .commit_table_from_loaded(
+            &f.head.ident,
+            &f.head,
+            &next_dup,
+            &CommitOptions::new().with_strict_history_validation(true),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        fast_err.contains("inconsistent live file") && slow_err.contains("inconsistent live file"),
+        "duplicate live append must fail in both modes: fast={fast_err}, slow={slow_err}"
     );
     Ok(())
 }
