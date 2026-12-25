@@ -65,6 +65,7 @@ use arrow_schema::TimeUnit;
 use bytes::Bytes;
 use goose_iceberg_spec::Entry;
 use goose_iceberg_spec::Field;
+use goose_iceberg_spec::IcebergType;
 use goose_iceberg_spec::Literal;
 use goose_iceberg_spec::ROW_ID;
 use goose_iceberg_spec::UPDATED_ID;
@@ -72,11 +73,15 @@ use goose_iceberg_spec::decimal_type;
 use goose_iceberg_spec::fixed_width;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 pub use visibility::*;
 pub use writer::*;
 
-fn data_type(ty: &str) -> Result<DataType> {
+fn data_type(ty: &IcebergType) -> Result<DataType> {
+    let ty = ty
+        .as_primitive()
+        .with_context(|| format!("nested {ty} projection is unsupported"))?;
     use DataType::*;
     Ok(match ty {
         "long" => Int64,
@@ -146,17 +151,17 @@ pub fn write_parquet(batch: &RecordBatch) -> Result<Vec<u8>> {
     Ok(writer.into_inner()?)
 }
 
-fn fill(field: &Field, n: usize) -> Result<ArrayRef> {
-    Ok(match field.default_literal()? {
+fn fill(field: &Field, value: &Literal, n: usize) -> Result<ArrayRef> {
+    Ok(match value {
         Literal::Null => {
             ensure!(!field.required, "missing required field {}", field.id);
             new_null_array(&data_type(&field.ty)?, n)
         }
-        Literal::Boolean(v) => Arc::new(BooleanArray::from(vec![v; n])),
-        Literal::Long(v) => Arc::new(Int64Array::from(vec![v; n])),
-        Literal::Int(v) => Arc::new(Int32Array::from(vec![v; n])),
-        Literal::Float(v) => Arc::new(Float32Array::from(vec![v; n])),
-        Literal::Double(v) => Arc::new(Float64Array::from(vec![v; n])),
+        Literal::Boolean(v) => Arc::new(BooleanArray::from(vec![*v; n])),
+        Literal::Long(v) => Arc::new(Int64Array::from(vec![*v; n])),
+        Literal::Int(v) => Arc::new(Int32Array::from(vec![*v; n])),
+        Literal::Float(v) => Arc::new(Float32Array::from(vec![*v; n])),
+        Literal::Double(v) => Arc::new(Float64Array::from(vec![*v; n])),
         Literal::String(v) => Arc::new(StringArray::from(vec![v.as_str(); n])),
         Literal::Binary(v) => Arc::new(BinaryArray::from(vec![v.as_slice(); n])),
         Literal::Uuid(v) => Arc::new(FixedSizeBinaryArray::try_from_iter(std::iter::repeat_n(
@@ -166,15 +171,15 @@ fn fill(field: &Field, n: usize) -> Result<ArrayRef> {
             v.as_slice(),
             n,
         ))?),
-        Literal::Date(v) => Arc::new(Date32Array::from(vec![v; n])),
-        Literal::Time(v) => Arc::new(Time64MicrosecondArray::from(vec![v; n])),
+        Literal::Date(v) => Arc::new(Date32Array::from(vec![*v; n])),
+        Literal::Time(v) => Arc::new(Time64MicrosecondArray::from(vec![*v; n])),
         Literal::Timestamp(v) => Arc::new(
-            TimestampMicrosecondArray::from(vec![v; n])
+            TimestampMicrosecondArray::from(vec![*v; n])
                 .with_timezone_opt((field.ty == "timestamptz").then_some("UTC")),
         ),
         Literal::Decimal(v) => {
-            let (p, s) = decimal_type(&field.ty).context("invalid decimal")?;
-            Arc::new(Decimal128Array::from(vec![v; n]).with_precision_and_scale(p, s)?)
+            let (p, s) = decimal_type(field.ty.as_str()).context("invalid decimal")?;
+            Arc::new(Decimal128Array::from(vec![*v; n]).with_precision_and_scale(p, s)?)
         }
     })
 }
@@ -220,6 +225,15 @@ fn lineage(
 /// Validate footer, physical IDs and types even for zero-row files. Read all
 /// batches so corrupt pages cannot pass validation behind a delete mask.
 pub fn read_parquet(bytes: Bytes, file: &Entry, fields: &[Field]) -> Result<Vec<RecordBatch>> {
+    read_batches(bytes, file, fields, true)
+}
+
+fn read_batches(
+    bytes: Bytes,
+    file: &Entry,
+    fields: &[Field],
+    project: bool,
+) -> Result<Vec<RecordBatch>> {
     ensure!(
         bytes.len() as u64 == file.size && bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1"),
         "invalid Parquet size or envelope"
@@ -244,6 +258,8 @@ pub fn read_parquet(bytes: Bytes, file: &Entry, fields: &[Field]) -> Result<Vec<
         );
     }
     let schema = arrow_schema(fields)?;
+    let mut defaults = BTreeMap::new();
+    let mut roots = Vec::new();
     for (field, target) in fields.iter().zip(schema.fields()) {
         if matches!(field.id, ROW_ID | UPDATED_ID) {
             ensure!(
@@ -252,6 +268,7 @@ pub fn read_parquet(bytes: Bytes, file: &Entry, fields: &[Field]) -> Result<Vec<
             );
         }
         if let Some(&i) = indices.get(&field.id) {
+            roots.push(i);
             let actual = reader.schema().field(i).data_type();
             ensure!(
                 actual == target.data_type()
@@ -267,9 +284,31 @@ pub fn read_parquet(bytes: Bytes, file: &Entry, fields: &[Field]) -> Result<Vec<
         } else if file.content != 0 {
             bail!("missing delete field {}", field.id)
         } else if !matches!(field.id, ROW_ID | UPDATED_ID) {
-            fill(field, 1)?;
+            let value = field.default_literal()?;
+            ensure!(
+                !field.required || value != Literal::Null,
+                "missing required field {}",
+                field.id
+            );
+            defaults.insert(field.id, value);
         }
     }
+    let reader = if project {
+        // Parquet emits projected roots in physical order, independent of request order.
+        roots.sort_unstable();
+        indices.retain(|_, index| {
+            if let Ok(projected) = roots.binary_search(index) {
+                *index = projected;
+                true
+            } else {
+                false
+            }
+        });
+        let mask = ProjectionMask::roots(reader.parquet_schema(), roots);
+        reader.with_projection(mask)
+    } else {
+        reader
+    };
     let mut base = 0;
     let mut output = Vec::new();
     for batch in reader.build()? {
@@ -314,7 +353,7 @@ pub fn read_parquet(bytes: Bytes, file: &Entry, fields: &[Field]) -> Result<Vec<
                     _ => a.clone(),
                 }
             } else {
-                fill(f, n)?
+                fill(f, &defaults[&f.id], n)?
             };
             arrays.push(array)
         }
@@ -329,5 +368,5 @@ pub fn read_parquet(bytes: Bytes, file: &Entry, fields: &[Field]) -> Result<Vec<
     Ok(output)
 }
 pub fn validate_readability(bytes: Bytes, file: &Entry, fields: &[Field]) -> Result<()> {
-    read_parquet(bytes, file, fields).map(drop)
+    read_batches(bytes, file, fields, false).map(drop)
 }

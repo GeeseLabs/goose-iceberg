@@ -20,6 +20,7 @@ use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 
+use crate::IcebergType;
 use crate::Literal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,14 +104,18 @@ pub fn hash(value: &Literal) -> Result<u32> {
     })
 }
 impl Transform {
-    pub fn supports(self, ty: &str) -> bool {
+    pub fn supports(self, ty: &IcebergType) -> bool {
+        let Some(ty) = ty.as_primitive() else {
+            return false;
+        };
         match self {
-            Self::Identity | Self::Void => true,
+            Self::Identity => ty != "unknown",
+            Self::Void => true,
             Self::Year | Self::Month | Self::Day => {
                 matches!(ty, "date" | "timestamp" | "timestamptz")
             }
             Self::Hour => matches!(ty, "timestamp" | "timestamptz"),
-            Self::Bucket(_) => !matches!(ty, "float" | "double" | "boolean"),
+            Self::Bucket(_) => !matches!(ty, "float" | "double" | "boolean" | "unknown"),
             Self::Truncate(_) => {
                 matches!(ty, "int" | "long" | "string" | "binary")
                     || crate::decimal_type(ty).is_some()
@@ -119,10 +124,12 @@ impl Transform {
     }
 
     /// Identity, truncate and void preserve the source type, including fixed widths.
-    pub(crate) fn result_type(self, source: &str) -> Result<&str> {
+    pub fn result_type(self, source: &IcebergType) -> Result<&str> {
         ensure!(self.supports(source), "invalid partition transform source");
         Ok(match self {
-            Self::Identity | Self::Void | Self::Truncate(_) => source,
+            Self::Identity | Self::Void | Self::Truncate(_) => {
+                source.as_primitive().context("expected primitive source")?
+            }
             Self::Bucket(_) | Self::Year | Self::Month | Self::Day | Self::Hour => "int",
         })
     }

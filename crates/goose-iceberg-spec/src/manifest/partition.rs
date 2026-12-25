@@ -38,18 +38,26 @@ impl<'a> PartitionField<'a> {
         writer_schema: &'a Value,
         spec: &'a Value,
     ) -> Result<Vec<Self>> {
-        let sources = writer_schema["fields"].as_array().unwrap();
+        let specs = spec["fields"]
+            .as_array()
+            .context("missing partition fields")?;
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema_id = i32::try_from(number(writer_schema, "schema-id")?)?;
+        let sources = crate::schema::columns(table.schema_fields(schema_id)?);
         let mut fields = Vec::new();
-        for f in spec["fields"].as_array().unwrap() {
+        for f in specs {
             let source_id = f["source-id"].as_i64().unwrap() as i32;
             let source = sources
                 .iter()
-                .find(|s| s["id"] == source_id)
+                .find(|s| s.id == source_id)
+                .and_then(|s| s.field)
                 .context("partition source missing from writer schema")?;
             let name = string(f, "name")?;
             let id = number(f, "field-id")?;
             let transform = string(f, "transform")?.parse::<Transform>()?;
-            let writer = transform.result_type(string(source, "type")?)?;
+            let writer = transform.result_type(&source.ty)?;
             let promoted = transform.result_type(&table.historical_field(source_id)?.ty)?;
             let avro = match writer {
                 "date" => json!("int"),

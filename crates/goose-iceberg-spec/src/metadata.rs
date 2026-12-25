@@ -15,6 +15,9 @@
 // Allocation checks adapted from GooseFlow (Copyright 2026 GooseFlow Developers, Apache-2.0).
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -25,6 +28,9 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::Field;
+use crate::Schema;
+use crate::schema::columns;
+use crate::schema::max_field_id;
 use crate::transform::Transform;
 
 pub type Summary = BTreeMap<String, String>;
@@ -47,6 +53,26 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    fn validate(&self, schemas: &BTreeMap<i32, (usize, Vec<Field>)>, last: u64) -> Result<()> {
+        ensure!(
+            matches!(
+                self.summary.get("operation").map(String::as_str),
+                Some("append" | "replace" | "overwrite" | "delete")
+            ),
+            "invalid snapshot operation"
+        );
+        ensure!(
+            self.snapshot_id > 0
+                && self.parent_snapshot_id.is_none_or(|id| id > 0)
+                && !self.manifest_list.is_empty()
+                && self.timestamp_ms >= 0
+                && self.schema_id.is_none_or(|id| schemas.contains_key(&id))
+                && (1..=last).contains(&self.sequence_number),
+            "invalid snapshot"
+        );
+        Ok(())
+    }
+
     pub fn allocation(&self) -> Result<Option<std::ops::Range<u64>>> {
         match (self.first_row_id, self.added_rows) {
             (None, None) => Ok(None),
@@ -96,24 +122,85 @@ fn allocation_cursor(metadata: &Value, snapshots: &BTreeMap<i64, Snapshot>) -> R
     Ok(next)
 }
 
+// Path-copy only the bits of the new ID, at most 63 branches even for
+// adversarial IDs. Older proposals remain independently readable.
+#[derive(Clone, Debug, Default)]
+struct Appends(Option<Arc<Node>>);
+
+#[derive(Clone, Debug)]
+struct Node {
+    snapshot: Arc<Snapshot>,
+    children: [Appends; 2],
+}
+
+impl Appends {
+    fn get(&self, id: i64) -> Option<&Snapshot> {
+        let mut cursor = self;
+        let mut bits = id as u64;
+        while let Some(node) = &cursor.0 {
+            if node.snapshot.snapshot_id == id {
+                return Some(&node.snapshot);
+            }
+            cursor = &node.children[(bits & 1) as usize];
+            bits >>= 1;
+        }
+        None
+    }
+
+    fn insert(&mut self, snapshot: &Snapshot) {
+        let mut cursor = self;
+        let mut bits = snapshot.snapshot_id as u64;
+        while let Some(ref mut node) = cursor.0 {
+            cursor = &mut Arc::make_mut(node).children[(bits & 1) as usize];
+            bits >>= 1;
+        }
+        cursor.0 = Some(Arc::new(Node {
+            snapshot: Arc::new(snapshot.clone()),
+            children: Default::default(),
+        }));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Snapshots {
+    base: Arc<BTreeMap<i64, Snapshot>>,
+    // Filling an expired parent ID would invalidate an older child's sequence.
+    reserved: Arc<HashSet<i64>>,
+    appended: Appends,
+}
+
+impl Snapshots {
+    pub(crate) fn get(&self, id: &i64) -> Option<&Snapshot> {
+        self.appended.get(*id).or_else(|| self.base.get(id))
+    }
+
+    pub(crate) fn contains_key(&self, id: &i64) -> bool {
+        self.get(id).is_some()
+    }
+}
+
 /// Validated, immutable metadata. Preserve unknown properties, logs and schema attributes.
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
-    pub(crate) metadata: Value,
-    pub(crate) snapshots: BTreeMap<i64, Snapshot>,
+    pub(crate) metadata: Arc<Value>,
+    pub(crate) snapshots: Snapshots,
+    // Materialize the public contiguous JSON and sorted map only on demand.
+    materialized: Arc<OnceLock<(Value, BTreeMap<i64, Snapshot>)>>,
+    last_sequence: u64,
     current: Option<i64>,
     next_row_id: Option<u64>,
     current_schema: i32,
     // Schema ID -> original JSON position and validated fields, in ID order.
-    schemas: BTreeMap<i32, (usize, Vec<Field>)>,
-    historical: BTreeMap<i32, Field>,
-    introduced: BTreeMap<i32, i32>,
+    schemas: Arc<BTreeMap<i32, (usize, Vec<Field>)>>,
+    parents: Arc<BTreeMap<i32, Option<i32>>>,
+    historical: Arc<BTreeMap<i32, Field>>,
+    introduced: Arc<BTreeMap<i32, i32>>,
     // Keep the first deletion and any gap preceding a deletion independently.
-    dropped: BTreeMap<i32, i32>,
-    incomplete_drops: BTreeSet<i32>,
+    dropped: Arc<BTreeMap<i32, i32>>,
+    incomplete_drops: Arc<BTreeSet<i32>>,
 }
 fn positive_id(v: &Value) -> Result<i32> {
-    let id: i32 = serde_json::from_value(v.clone())?;
+    let id = i32::try_from(v.as_i64().context("expected integer ID")?)?;
     ensure!(id >= 0, "invalid ID");
     Ok(id)
 }
@@ -197,7 +284,7 @@ impl TableMetadata {
         let mut meta = json!({
             "format-version":version,"table-uuid":uuid,"location":location,
             "last-sequence-number":0,"last-updated-ms":now_ms,
-            "last-column-id":fields.iter().map(|f|f.id).max().unwrap_or(0),
+            "last-column-id":max_field_id(fields),
             "schemas":[{"type":"struct","schema-id":0,"fields":fields}],"current-schema-id":0,
             "partition-specs":[{"spec-id":0,"fields":[]}],"default-spec-id":0,"last-partition-id":999,
             "sort-orders":[{"order-id":0,"fields":[]}],"default-sort-order-id":0,
@@ -212,7 +299,7 @@ impl TableMetadata {
         Self::validate(serde_json::from_slice(bytes)?)
     }
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&self.metadata)?)
+        Ok(serde_json::to_vec(self.json())?)
     }
     pub fn validate(metadata: Value) -> Result<Self> {
         ensure!(
@@ -245,29 +332,17 @@ impl TableMetadata {
         let current_schema = positive_id(&metadata["current-schema-id"])?;
         let mut history = BTreeMap::new();
         for (i, schema) in array(&metadata, "schemas")?.iter().enumerate() {
-            let id = positive_id(&schema["schema-id"])?;
-            let fields: Vec<Field> = serde_json::from_value(schema["fields"].clone())?;
-            if let Some(identifiers) = schema.get("identifier-field-ids") {
-                let mut seen = BTreeSet::new();
-                for id in identifiers
-                    .as_array()
-                    .context("invalid identifier fields")?
-                {
-                    let id = positive_id(id)?;
-                    ensure!(
-                        seen.insert(id)
-                            && fields.iter().any(|f| f.id == id
-                                && f.required
-                                && !matches!(f.ty.as_str(), "float" | "double")),
-                        "invalid identifier field"
-                    );
-                }
-            }
+            ensure!(schema["type"] == "struct", "invalid schema type");
+            let schema = Schema::deserialize(schema)?;
+            schema.validate()?;
             ensure!(
-                schema["type"] == "struct" && history.insert(id, (i, fields)).is_none(),
-                "invalid schema history"
+                history
+                    .insert(schema.schema_id, (i, schema.fields))
+                    .is_none(),
+                "duplicate schema ID"
             );
         }
+        let mut parents = BTreeMap::new();
         let mut historical = BTreeMap::<i32, Field>::new();
         let mut introduced = BTreeMap::new();
         let mut latest_ids = BTreeSet::new();
@@ -276,25 +351,31 @@ impl TableMetadata {
         let mut previous_schema = None;
         for (index, (&schema_id, (_, fields))) in history.iter().enumerate() {
             let mut ids = BTreeSet::new();
-            let mut names = BTreeSet::new();
-            for f in fields {
+            for column in columns(fields) {
+                let id = column.id;
+                ensure!(id <= last, "field ID exceeds last-column-id");
+                ids.insert(id);
                 ensure!(
-                    f.id > 0
-                        && f.id < 2147483448
-                        && f.id <= last
-                        && ids.insert(f.id)
-                        && !f.name.is_empty()
-                        && names.insert(&f.name),
-                    "invalid field ID or name"
+                    parents
+                        .insert(id, column.parent)
+                        .is_none_or(|p| p == column.parent),
+                    "field {id} moved between parents"
                 );
-                f.default_literal()?;
-                f.parse_default(&f.write_default)?;
-                if index > 0 {
-                    // A gap does not reset the last known type or optionality.
-                    f.validate_evolution(historical.get(&f.id))?;
+                introduced.entry(id).or_insert(schema_id);
+                if let Some(f) = column.field {
+                    // Root evolution checks its entire subtree, including
+                    // required children added to existing structs. Also check
+                    // previously seen nested fields in case a gap dropped them
+                    // from their parent struct in an earlier schema.
+                    if index > 0 {
+                        if column.parent.is_none() {
+                            f.validate_evolution(historical.get(&id))?;
+                        } else if let Some(old) = historical.get(&id) {
+                            f.validate_evolution(Some(old))?;
+                        }
+                    }
+                    historical.insert(id, f.clone());
                 }
-                introduced.entry(f.id).or_insert(schema_id);
-                historical.insert(f.id, f.clone());
             }
             for &id in latest_ids.difference(&ids) {
                 dropped.entry(id).or_insert(schema_id);
@@ -317,23 +398,10 @@ impl TableMetadata {
         let mut sequences = BTreeSet::new();
         if metadata.get("snapshots").is_some() {
             for item in array(&metadata, "snapshots")? {
-                let s: Snapshot = serde_json::from_value(item.clone())?;
+                let s = Snapshot::deserialize(item)?;
+                s.validate(&history, last)?;
                 ensure!(
-                    matches!(
-                        s.summary.get("operation").map(String::as_str),
-                        Some("append" | "replace" | "overwrite" | "delete")
-                    ),
-                    "invalid snapshot operation"
-                );
-                ensure!(
-                    s.snapshot_id > 0
-                        && s.parent_snapshot_id.is_none_or(|id| id > 0)
-                        && !s.manifest_list.is_empty()
-                        && s.timestamp_ms >= 0
-                        && s.schema_id.is_none_or(|id| history.contains_key(&id))
-                        && s.sequence_number > 0
-                        && s.sequence_number <= last
-                        && sequences.insert(s.sequence_number)
+                    sequences.insert(s.sequence_number)
                         && snapshots.insert(s.snapshot_id, s).is_none(),
                     "invalid snapshot or duplicate sequence"
                 );
@@ -348,14 +416,16 @@ impl TableMetadata {
             }
         }
         let next_row_id = allocation_cursor(&metadata, &snapshots)?;
-        let current =
-            match serde_json::from_value::<Option<i64>>(metadata["current-snapshot-id"].clone())? {
-                None | Some(-1) => None,
-                Some(id) => {
+        let current = match &metadata["current-snapshot-id"] {
+            Value::Null => None,
+            v => match v.as_i64().context("invalid current snapshot ID")? {
+                -1 => None,
+                id => {
                     ensure!(snapshots.contains_key(&id), "unknown current snapshot");
                     Some(id)
                 }
-            };
+            },
+        };
         if let Some(refs) = metadata.get("refs") {
             let refs = refs.as_object().context("refs must be an object")?;
             for (name, r) in refs {
@@ -387,21 +457,39 @@ impl TableMetadata {
                 "main and current snapshot disagree"
             );
         }
+        let reserved = snapshots
+            .values()
+            .flat_map(|s| std::iter::once(s.snapshot_id).chain(s.parent_snapshot_id))
+            .collect();
         Ok(Self {
-            metadata,
-            snapshots,
+            metadata: Arc::new(metadata),
+            snapshots: Snapshots {
+                base: Arc::new(snapshots),
+                reserved: Arc::new(reserved),
+                appended: Appends::default(),
+            },
+            materialized: Arc::default(),
+            last_sequence: last,
             current,
             next_row_id,
             current_schema,
-            schemas: history,
-            historical,
-            introduced,
-            dropped,
-            incomplete_drops,
+            schemas: Arc::new(history),
+            parents: Arc::new(parents),
+            historical: Arc::new(historical),
+            introduced: Arc::new(introduced),
+            dropped: Arc::new(dropped),
+            incomplete_drops: Arc::new(incomplete_drops),
         })
     }
     pub fn json(&self) -> &Value {
-        &self.metadata
+        if self.snapshots.appended.0.is_none() {
+            &self.metadata
+        } else {
+            &self.materialize().0
+        }
+    }
+    pub(crate) fn schema_fields(&self, id: i32) -> Result<&[Field]> {
+        Ok(&self.schemas.get(&id).context("unknown writer schema")?.1)
     }
     pub fn fields(&self) -> &[Field] {
         &self.schemas[&self.current_schema].1
@@ -411,12 +499,14 @@ impl TableMetadata {
     }
     /// Check metadata evolution before validating the actual data writers.
     pub fn validate_schema_transition(&self, prior: Option<&Self>) -> Result<()> {
-        for field in self.fields() {
-            field.validate_evolution(Some(&self.historical[&field.id]))?;
+        for column in columns(self.fields()) {
+            if let Some(field) = column.field {
+                field.validate_evolution(Some(&self.historical[&field.id]))?;
+            }
             ensure!(
-                !self.incomplete_drops.contains(&field.id),
+                !self.incomplete_drops.contains(&column.id),
                 "incomplete history for deleted field {}",
-                field.id
+                column.id
             );
         }
         // On creation the entire history is new. Selecting an existing schema
@@ -426,7 +516,7 @@ impl TableMetadata {
             .iter()
             .filter(|(id, _)| prior.is_none_or(|p| !p.schemas.contains_key(id)));
         for (&schema_id, (_, fields)) in new_schemas.clone() {
-            for f in fields {
+            for f in columns(fields) {
                 ensure!(
                     self.dropped.get(&f.id).is_none_or(|&drop| drop > schema_id),
                     "cannot reuse deleted field {} in new schema {schema_id}",
@@ -437,20 +527,25 @@ impl TableMetadata {
         let Some(prior) = prior else {
             return Ok(());
         };
-        for (id, field) in &self.historical {
-            if let Some(old) = prior.historical.get(id) {
-                // If all definitions disappear, last-column-id still prevents
-                // reuse. Otherwise preserve promotions, relaxations and gaps.
+        for (id, parent) in self.parents.iter() {
+            ensure!(
+                prior.parents.get(id).is_none_or(|p| p == parent),
+                "field {id} moved between parents"
+            );
+            if let Some(field) = self.historical.get(id)
+                && let Some(old) = prior.historical.get(id)
+            {
                 field.validate_evolution(Some(old))?;
-                ensure!(
-                    !prior.dropped.contains_key(id) || self.dropped.contains_key(id),
-                    "erased deletion of field {id}"
-                );
-                ensure!(
-                    !prior.incomplete_drops.contains(id) || self.incomplete_drops.contains(id),
-                    "erased incomplete history for deleted field {id}"
-                );
             }
+            // Preserve deletion evidence for named fields and collection slots.
+            ensure!(
+                !prior.dropped.contains_key(id) || self.dropped.contains_key(id),
+                "erased deletion of field {id}"
+            );
+            ensure!(
+                !prior.incomplete_drops.contains(id) || self.incomplete_drops.contains(id),
+                "erased incomplete history for deleted field {id}"
+            );
         }
 
         // A rename is traceable when the original definition remains in history.
@@ -458,43 +553,50 @@ impl TableMetadata {
             .schemas
             .iter()
             .filter(|(id, _)| prior.schemas.contains_key(id))
-            .flat_map(|(_, (_, fields))| fields.iter().map(|f| (f.id, f.name.as_str())))
+            .flat_map(|(_, (_, fields))| {
+                columns(fields)
+                    .into_iter()
+                    .filter_map(|c| c.field)
+                    .map(|f| (f.id, f.name.as_str()))
+            })
             .collect();
         // Start from the published current schema even when all its
         // definitions are pruned in this update. Each new schema can
         // carry forward only IDs still present after the preceding one.
-        let mut active: BTreeSet<_> = prior.fields().iter().map(|f| f.id).collect();
+        let mut active: BTreeSet<_> = columns(prior.fields()).into_iter().map(|f| f.id).collect();
         let last = prior.metadata["last-column-id"].as_i64().unwrap();
         let mut seen = BTreeSet::new();
         for (&schema_id, (_, fields)) in new_schemas {
-            for f in fields {
+            let cols = columns(fields);
+            for f in &cols {
                 let allocated = i64::from(f.id) <= last;
                 ensure!(
                     !allocated || (active.contains(&f.id) && !prior.dropped.contains_key(&f.id)),
                     "cannot reuse deleted field {} in new schema {schema_id}",
                     f.id
                 );
+                let Some(field) = f.field else { continue };
                 if allocated {
                     let previous = prior.historical_field(f.id)?;
                     ensure!(
-                        previous.name == f.name
+                        previous.name == field.name
                             || retained_names.contains(&(f.id, previous.name.as_str())),
                         "untraceable reuse of column ID {}",
                         f.id
                     );
-                    f.validate_evolution(Some(previous))?;
-                } else if seen.insert(f.id) {
-                    f.validate_evolution(None)?;
+                    field.validate_evolution(Some(previous))?;
+                } else if f.parent.is_none() && seen.insert(f.id) {
+                    field.validate_evolution(None)?;
                 }
             }
-            active = fields.iter().map(|f| f.id).collect();
+            active = cols.iter().map(|f| f.id).collect();
         }
         Ok(())
     }
 
     pub(crate) fn branch_heads(&self) -> BTreeSet<i64> {
         let mut heads: BTreeSet<_> = self.current.into_iter().collect();
-        if let Some(refs) = self.metadata["refs"].as_object() {
+        if let Some(refs) = self.json()["refs"].as_object() {
             for r in refs.values().filter(|r| r["type"] == "branch") {
                 heads.insert(r["snapshot-id"].as_i64().unwrap());
             }
@@ -514,9 +616,9 @@ impl TableMetadata {
             }
         }
         // An atomic drop can also prune the field's only definition.
-        for (&id, &introduced) in &prior.introduced {
+        for (&id, &introduced) in prior.introduced.iter() {
             ensure!(
-                writer >= introduced || self.historical.contains_key(&id),
+                writer >= introduced || self.introduced.contains_key(&id),
                 "writer schema {writer} predates deleted field {id}"
             );
         }
@@ -534,7 +636,7 @@ impl TableMetadata {
         earlier_schema: Option<i32>,
     ) -> Result<()> {
         let Some(id) = writer else {
-            for field in self.fields() {
+            for field in columns(self.fields()).into_iter().filter_map(|c| c.field) {
                 ensure!(
                     !field.required || !self.dropped.contains_key(&field.id),
                     "unknown writer for deleted field {}",
@@ -551,11 +653,18 @@ impl TableMetadata {
             .get(&id)
             .or_else(|| prior?.schemas.get(&id))
             .context("unknown data writer schema")?;
-        let by_id: BTreeMap<_, _> = fields.iter().map(|f| (f.id, f)).collect();
-        for field in self.fields() {
+        let by_id: BTreeMap<_, _> = columns(fields)
+            .into_iter()
+            .map(|c| (c.id, c.field))
+            .collect();
+        for column in columns(self.fields()) {
+            let Some(field) = column.field else { continue };
             if let Some(old) = by_id.get(&field.id) {
-                field.validate_evolution(Some(old))?;
-            } else if field.required {
+                // Root evolution already descends through every matching member.
+                if column.parent.is_none() {
+                    field.validate_evolution(*old)?;
+                }
+            } else if field.required && column.parent.is_none_or(|p| by_id.contains_key(&p)) {
                 // Both the writer and every earlier snapshot must predate
                 // introduction. A rollback can reuse a lower schema ID.
                 // Expiring a schema cannot move introduction forward.
@@ -584,10 +693,14 @@ impl TableMetadata {
         self.metadata["format-version"].as_u64().unwrap() as u8
     }
     pub fn current(&self) -> Option<&Snapshot> {
-        self.current.map(|id| &self.snapshots[&id])
+        self.current.and_then(|id| self.snapshots.get(&id))
     }
     pub fn snapshots(&self) -> &BTreeMap<i64, Snapshot> {
-        &self.snapshots
+        if self.snapshots.appended.0.is_none() {
+            &self.snapshots.base
+        } else {
+            &self.materialize().1
+        }
     }
     pub fn next_row_id(&self) -> Option<u64> {
         self.next_row_id
@@ -614,37 +727,69 @@ impl TableMetadata {
         snapshot.added_rows = Some(cursor - start);
         Ok(first)
     }
+    /// Append without revalidating or copying prior snapshots. The public
+    /// JSON and sorted snapshot views are built on first access.
     pub fn with_snapshot(&self, snapshot: &Snapshot) -> Result<Self> {
-        let mut meta = self.metadata.clone();
+        snapshot.validate(&self.schemas, i64::MAX as u64)?;
+        let id = snapshot.snapshot_id;
         ensure!(
-            snapshot.sequence_number > meta["last-sequence-number"].as_u64().unwrap()
+            snapshot.sequence_number > self.last_sequence
                 && snapshot.parent_snapshot_id == self.current
                 && snapshot.first_row_id == self.next_row_id,
             "stale snapshot proposal"
         );
-        if let Some(range) = snapshot.allocation()? {
-            meta["next-row-id"] = json!(range.end)
-        }
-        let id = snapshot.snapshot_id;
-        meta["last-sequence-number"] = json!(snapshot.sequence_number);
-        meta["last-updated-ms"] = json!(snapshot.timestamp_ms);
-        meta["current-snapshot-id"] = json!(id);
-        if meta["refs"]["main"].is_null() {
-            meta["refs"]["main"] = json!({"type":"branch"});
-        }
-        meta["refs"]["main"]["snapshot-id"] = json!(id);
-        for (key, item) in [
-            ("snapshots", json!(snapshot)),
-            (
-                "snapshot-log",
-                json!({"timestamp-ms":snapshot.timestamp_ms,"snapshot-id":id}),
-            ),
-        ] {
-            if meta[key].is_null() {
-                meta[key] = json!([])
+        ensure!(
+            !self.snapshots.reserved.contains(&id) && self.snapshots.appended.get(id).is_none(),
+            "duplicate snapshot or expired parent ID"
+        );
+        let log = &self.metadata["snapshot-log"];
+        ensure!(log.is_null() || log.is_array(), "bad log");
+        let mut next = self.clone();
+        next.next_row_id = snapshot.allocation()?.map(|r| r.end);
+        next.current = Some(id);
+        next.last_sequence = snapshot.sequence_number;
+        next.snapshots.appended.insert(snapshot);
+        next.materialized = Arc::default();
+        Ok(next)
+    }
+
+    fn materialize(&self) -> &(Value, BTreeMap<i64, Snapshot>) {
+        self.materialized.get_or_init(|| {
+            let mut meta = (*self.metadata).clone();
+            let mut snapshots = (*self.snapshots.base).clone();
+            let mut pending = Vec::new();
+            let mut cursor = self.current;
+            while let Some(s) = cursor.and_then(|id| self.snapshots.appended.get(id)) {
+                pending.push(s);
+                cursor = s.parent_snapshot_id;
             }
-            meta[key].as_array_mut().context("bad log")?.push(item);
-        }
-        Self::validate(meta)
+            for s in pending.into_iter().rev() {
+                snapshots.insert(s.snapshot_id, s.clone());
+                for (key, item) in [
+                    ("snapshots", json!(s)),
+                    (
+                        "snapshot-log",
+                        json!({"timestamp-ms":s.timestamp_ms,"snapshot-id":s.snapshot_id}),
+                    ),
+                ] {
+                    if meta[key].is_null() {
+                        meta[key] = json!([]);
+                    }
+                    meta[key].as_array_mut().expect("validated log").push(item);
+                }
+            }
+            let head = self.current().expect("appended snapshot");
+            if let Some(end) = self.next_row_id {
+                meta["next-row-id"] = json!(end);
+            }
+            meta["last-sequence-number"] = json!(self.last_sequence);
+            meta["last-updated-ms"] = json!(head.timestamp_ms);
+            meta["current-snapshot-id"] = json!(head.snapshot_id);
+            if meta["refs"]["main"].is_null() {
+                meta["refs"]["main"] = json!({"type":"branch"});
+            }
+            meta["refs"]["main"]["snapshot-id"] = json!(head.snapshot_id);
+            (meta, snapshots)
+        })
     }
 }

@@ -15,6 +15,7 @@
 //! Flat Iceberg writers with field-ID projection and untruncated Iceberg metrics.
 use std::cmp::Ordering;
 
+use goose_iceberg_spec::encode_bound;
 use goose_iceberg_spec::puffin::Roaring64Bitmap;
 use goose_iceberg_spec::puffin::{self};
 use parquet::basic::Compression;
@@ -35,6 +36,8 @@ pub struct WrittenParquet {
     pub bytes: Vec<u8>,
     pub record_count: u64,
     pub file_size_in_bytes: u64,
+    pub value_counts: BTreeMap<i32, u64>,
+    pub nan_value_counts: BTreeMap<i32, u64>,
     pub null_value_counts: BTreeMap<i32, u64>,
     /// Iceberg single-value binary encoding. All-null and all-NaN columns have no bounds.
     pub lower_bounds: BTreeMap<i32, Vec<u8>>,
@@ -44,8 +47,8 @@ pub struct WrittenParquet {
 fn extrema<T: Copy>(
     mut values: impl Iterator<Item = T>,
     cmp: impl Fn(&T, &T) -> Ordering,
-    encode: impl Fn(T) -> Vec<u8>,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+    literal: impl Fn(T) -> Literal,
+) -> Option<(Literal, Literal)> {
     let mut min = values.next()?;
     let mut max = min;
     for v in values {
@@ -56,66 +59,90 @@ fn extrema<T: Copy>(
             max = v;
         }
     }
-    Some((encode(min), encode(max)))
+    Some((literal(min), literal(max)))
 }
 
-fn decimal(v: i128) -> Vec<u8> {
-    // Minimal signed two's complement, retaining the sign bit.
-    let leading = if v < 0 {
-        v.leading_ones()
-    } else {
-        v.leading_zeros()
-    };
-    v.to_be_bytes()[((leading - 1) / 8) as usize..].to_vec()
+// Compare before encoding. Little-endian bounds cannot be ordered as bytes.
+fn compare(a: &Literal, b: &Literal) -> Ordering {
+    use Literal::*;
+    match (a, b) {
+        (Boolean(x), Boolean(y)) => x.cmp(y),
+        (Int(x), Int(y)) => x.cmp(y),
+        (Long(x), Long(y)) => x.cmp(y),
+        (Decimal(x), Decimal(y)) => x.cmp(y),
+        (Float(x), Float(y)) => x.total_cmp(y),
+        (Double(x), Double(y)) => x.total_cmp(y),
+        (Binary(x), Binary(y)) => x.cmp(y),
+        _ => unreachable!("column type checked during projection"),
+    }
 }
 
-type Bounds = (Vec<u8>, Vec<u8>);
+#[derive(Default)]
+struct Metrics {
+    rows: u64,
+    nulls: u64,
+    nans: u64,
+    bounds: Option<(Literal, Literal)>,
+}
 
-fn bounds(ty: &DataType, columns: &[&ArrayRef]) -> Result<Option<Bounds>> {
-    macro_rules! values {
-        ($array:ty) => {
-            columns
-                .iter()
-                .map(|a| {
-                    a.as_any()
-                        .downcast_ref::<$array>()
-                        .context("unexpected array implementation")
-                })
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flat_map(|a| a.iter().flatten())
-        };
-    }
-    macro_rules! integer {
-        ($array:ty) => {
-            extrema(values!($array), Ord::cmp, |v| v.to_le_bytes().to_vec())
-        };
-    }
-    Ok(match ty {
-        DataType::Boolean => extrema(values!(BooleanArray), Ord::cmp, |v| vec![u8::from(v)]),
-        DataType::Int32 => integer!(Int32Array),
-        DataType::Int64 => integer!(Int64Array),
-        DataType::Date32 => integer!(Date32Array),
-        DataType::Time64(_) => integer!(Time64MicrosecondArray),
-        DataType::Timestamp(..) => integer!(TimestampMicrosecondArray),
-        DataType::Decimal128(..) => extrema(values!(Decimal128Array), Ord::cmp, decimal),
-        DataType::Float32 => extrema(
-            values!(Float32Array).filter(|v| !v.is_nan()),
-            f32::total_cmp,
-            |v| v.to_le_bytes().to_vec(),
-        ),
-        DataType::Float64 => extrema(
-            values!(Float64Array).filter(|v| !v.is_nan()),
-            f64::total_cmp,
-            |v| v.to_le_bytes().to_vec(),
-        ),
-        DataType::Utf8 => extrema(values!(StringArray), Ord::cmp, |v| v.as_bytes().to_vec()),
-        DataType::Binary => extrema(values!(BinaryArray), Ord::cmp, <[u8]>::to_vec),
-        DataType::FixedSizeBinary(_) => {
-            extrema(values!(FixedSizeBinaryArray), Ord::cmp, <[u8]>::to_vec)
+impl Metrics {
+    fn update(&mut self, column: &ArrayRef) -> Result<()> {
+        self.rows += column.len() as u64;
+        self.nulls += column.null_count() as u64;
+        macro_rules! values {
+            ($array:ty) => {
+                column
+                    .as_any()
+                    .downcast_ref::<$array>()
+                    .context("unexpected array implementation")?
+                    .iter()
+                    .flatten()
+            };
         }
-        _ => bail!("unsupported Iceberg type"),
-    })
+        macro_rules! floats {
+            ($array:ty) => {
+                values!($array).filter(|v| {
+                    self.nans += u64::from(v.is_nan());
+                    !v.is_nan()
+                })
+            };
+        }
+        let bytes = |v: &[u8]| Literal::Binary(v.to_vec());
+        let batch = match column.data_type() {
+            DataType::Boolean => extrema(values!(BooleanArray), Ord::cmp, Literal::Boolean),
+            DataType::Int32 => extrema(values!(Int32Array), Ord::cmp, Literal::Int),
+            DataType::Int64 => extrema(values!(Int64Array), Ord::cmp, Literal::Long),
+            DataType::Date32 => extrema(values!(Date32Array), Ord::cmp, Literal::Int),
+            DataType::Time64(_) => {
+                extrema(values!(Time64MicrosecondArray), Ord::cmp, Literal::Long)
+            }
+            DataType::Timestamp(..) => {
+                extrema(values!(TimestampMicrosecondArray), Ord::cmp, Literal::Long)
+            }
+            DataType::Decimal128(..) => {
+                extrema(values!(Decimal128Array), Ord::cmp, Literal::Decimal)
+            }
+            DataType::Float32 => extrema(floats!(Float32Array), f32::total_cmp, Literal::Float),
+            DataType::Float64 => extrema(floats!(Float64Array), f64::total_cmp, Literal::Double),
+            DataType::Utf8 => extrema(values!(StringArray).map(str::as_bytes), Ord::cmp, bytes),
+            DataType::Binary => extrema(values!(BinaryArray), Ord::cmp, bytes),
+            DataType::FixedSizeBinary(_) => extrema(values!(FixedSizeBinaryArray), Ord::cmp, bytes),
+            _ => bail!("unsupported Iceberg type"),
+        };
+        if let Some((lo, hi)) = batch {
+            if let Some((min, max)) = &mut self.bounds {
+                if compare(&lo, min).is_lt() {
+                    *min = lo;
+                }
+                if compare(&hi, max).is_gt() {
+                    *max = hi;
+                }
+            } else {
+                self.bounds = Some((lo, hi));
+            }
+        }
+        Ok(())
+    }
 }
 
 // Accept an ID-annotated batch (renames allowed) or unannotated fields
@@ -191,32 +218,44 @@ fn write(
     };
     let props = WriterProperties::builder().set_compression(codec).build();
     let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props))?;
-    let mut projected = Vec::new();
+    let mut metrics = selected
+        .iter()
+        .map(|_| Metrics::default())
+        .collect::<Vec<_>>();
     let mut record_count = 0u64;
     for batch in batches {
         let batch = project(fields, selected, schema.clone(), batch)?;
         record_count = record_count
             .checked_add(batch.num_rows() as u64)
             .context("row count overflow")?;
+        for (stats, column) in metrics.iter_mut().zip(batch.columns()) {
+            stats.update(column)?;
+        }
         writer.write(&batch)?;
-        projected.push(batch);
     }
     let bytes = writer.into_inner()?;
+    let mut value_counts = BTreeMap::new();
+    let mut nan_value_counts = BTreeMap::new();
     let mut null_value_counts = BTreeMap::new();
     let mut lower_bounds = BTreeMap::new();
     let mut upper_bounds = BTreeMap::new();
-    for (i, f) in selected.iter().enumerate() {
-        let columns: Vec<_> = projected.iter().map(|b| b.column(i)).collect();
-        null_value_counts.insert(f.id, columns.iter().map(|a| a.null_count() as u64).sum());
-        if let Some((lo, hi)) = bounds(schema.field(i).data_type(), &columns)? {
-            lower_bounds.insert(f.id, lo);
-            upper_bounds.insert(f.id, hi);
+    for (f, stats) in selected.iter().zip(metrics) {
+        value_counts.insert(f.id, stats.rows);
+        null_value_counts.insert(f.id, stats.nulls);
+        if matches!(f.ty.as_primitive(), Some("float" | "double")) {
+            nan_value_counts.insert(f.id, stats.nans);
+        }
+        if let Some((lo, hi)) = stats.bounds {
+            lower_bounds.insert(f.id, encode_bound(&lo).context("null lower bound")?);
+            upper_bounds.insert(f.id, encode_bound(&hi).context("null upper bound")?);
         }
     }
     Ok(WrittenParquet {
         file_size_in_bytes: bytes.len() as u64,
         bytes,
         record_count,
+        value_counts,
+        nan_value_counts,
         null_value_counts,
         lower_bounds,
         upper_bounds,
@@ -245,8 +284,9 @@ pub fn write_equality_deletes(
                 .find(|f| f.id == *id)
                 .context("unknown equality field")?;
             ensure!(
-                !matches!(f.ty.as_str(), "float" | "double"),
-                "invalid floating-point equality key"
+                f.ty.as_primitive()
+                    .is_some_and(|ty| !matches!(ty, "float" | "double" | "unknown")),
+                "invalid nested or floating-point equality key"
             );
             Ok(f.clone())
         })
