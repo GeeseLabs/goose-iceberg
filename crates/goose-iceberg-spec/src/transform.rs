@@ -88,6 +88,9 @@ pub fn hash(value: &Literal) -> Result<u32> {
     Ok(match value {
         Int(n) | Date(n) => murmur3(&i64::from(*n).to_le_bytes()),
         Long(n) | Timestamp(n) | Time(n) => murmur3(&n.to_le_bytes()),
+        // Iceberg v3 Spec Appendix B Note 3 (`BucketTimestampNano`): floor-divide
+        // nanoseconds to microseconds before Murmur3 hashing.
+        TimestampNanos(n) => murmur3(&n.div_euclid(1_000).to_le_bytes()),
         String(s) => murmur3(s.as_bytes()),
         Binary(b) | Fixed(b) => murmur3(b),
         Uuid(u) => murmur3(u),
@@ -112,9 +115,15 @@ impl Transform {
             Self::Identity => ty != "unknown",
             Self::Void => true,
             Self::Year | Self::Month | Self::Day => {
-                matches!(ty, "date" | "timestamp" | "timestamptz")
+                matches!(
+                    ty,
+                    "date" | "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns"
+                )
             }
-            Self::Hour => matches!(ty, "timestamp" | "timestamptz"),
+            Self::Hour => matches!(
+                ty,
+                "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns"
+            ),
             Self::Bucket(_) => !matches!(ty, "float" | "double" | "boolean" | "unknown"),
             Self::Truncate(_) => {
                 matches!(ty, "int" | "long" | "string" | "binary")
@@ -165,16 +174,16 @@ impl Transform {
                 Binary(b) => Binary(b[..b.len().min(n as usize)].to_vec()),
                 _ => bail!("unsupported truncate source"),
             },
-            Self::Hour => {
-                let Timestamp(t) = v else {
-                    bail!("expected timestamp")
-                };
-                Int(t.div_euclid(3_600_000_000).try_into()?)
-            }
+            Self::Hour => match v {
+                Timestamp(t) => Int(t.div_euclid(3_600_000_000).try_into()?),
+                TimestampNanos(t) => Int(t.div_euclid(3_600_000_000_000).try_into()?),
+                _ => bail!("expected timestamp"),
+            },
             _ => {
                 let days = match v {
                     Date(d) => *d,
                     Timestamp(t) => t.div_euclid(86_400_000_000).try_into()?,
+                    TimestampNanos(t) => t.div_euclid(86_400_000_000_000).try_into()?,
                     _ => bail!("expected date or timestamp"),
                 };
                 if self == Self::Day {

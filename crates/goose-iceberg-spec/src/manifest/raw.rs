@@ -20,6 +20,7 @@
 //! can share one hardened Avro OCF implementation.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -507,6 +508,25 @@ pub fn encode_manifest(
     format_version: u8,
     user_metadata: &[(&str, String)],
 ) -> Result<Vec<u8>> {
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    for pf in partition_fields {
+        ensure!(
+            pf.field_id >= 1000,
+            "invalid Iceberg partition field-id {} (must be >= 1000)",
+            pf.field_id
+        );
+        ensure!(
+            seen_ids.insert(pf.field_id),
+            "duplicate Iceberg partition field-id {}",
+            pf.field_id
+        );
+        ensure!(
+            seen_names.insert(pf.avro_name.as_str()),
+            "duplicate Iceberg partition Avro field name '{}'",
+            pf.avro_name
+        );
+    }
     let mut blocks = Avro::default();
     let mut block_count = 0u64;
     let mut body = Avro::default();
@@ -594,7 +614,11 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<(RawManifestHeader, Vec<RawManife
         partition_field_ids: BTreeMap::new(),
         partition_decimals: BTreeMap::new(),
     };
-    extract_partition_schema_attrs(&schema, &mut header)?;
+    let format_version = match container.metadata.get("format-version") {
+        Some(_) => Some(container.header("format-version")?.parse::<u8>()?),
+        None => None,
+    };
+    extract_partition_schema_attrs(&schema, format_version, &mut header)?;
 
     let mut out = Vec::with_capacity(records.len());
     for record in records {
@@ -664,6 +688,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<(RawManifestHeader, Vec<RawManife
 
 fn extract_partition_schema_attrs<'a>(
     schema: &'a Schema,
+    format_version: Option<u8>,
     header: &mut RawManifestHeader,
 ) -> Result<()> {
     let resolved = ResolvedSchema::new(schema)?;
@@ -692,14 +717,35 @@ fn extract_partition_schema_attrs<'a>(
         ty = &field.schema;
     }
     if let Schema::Record(record) = inner(ty) {
+        let require_ids = format_version.is_some_and(|v| v >= 2);
+        let mut seen_ids = BTreeSet::new();
         for field in &record.fields {
-            if let Some(id) = field
-                .custom_attributes
-                .get("field-id")
-                .and_then(Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok())
-            {
-                header.partition_field_ids.insert(id, field.name.clone());
+            match field.custom_attributes.get("field-id") {
+                Some(raw_id) => {
+                    let id = raw_id
+                        .as_i64()
+                        .and_then(|v| i32::try_from(v).ok())
+                        .with_context(|| {
+                            format!(
+                                "invalid non-integer partition field-id on '{}': {raw_id}",
+                                field.name
+                            )
+                        })?;
+                    ensure!(
+                        id >= 1000,
+                        "invalid Iceberg partition field-id {id} on '{}' (must be >= 1000)",
+                        field.name
+                    );
+                    ensure!(
+                        seen_ids.insert(id),
+                        "duplicate Iceberg partition field-id {id}"
+                    );
+                    header.partition_field_ids.insert(id, field.name.clone());
+                }
+                None if require_ids => {
+                    bail!("partition field '{}' missing required field-id", field.name);
+                }
+                None => {}
             }
             if let Schema::Decimal(d) = inner(&field.schema)
                 && let (Ok(p), Ok(s)) = (u8::try_from(d.precision.get()), i8::try_from(d.scale))
