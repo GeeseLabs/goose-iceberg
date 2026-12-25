@@ -992,6 +992,7 @@ fn incremental_validation_blocks_backdated_writer_bypass_and_preserves_revert_pa
 
     // Valid `[P1-1]` revert #1 (Tier 2b -> full-history fallback via `may_need_full_history`):
     // s3 writes a NEW manifest whose `existing` entry references `F1a` from non-head ancestor `s1`.
+    // Verify BOTH `strict = false` and `strict = true` accept identically!
     {
         let t = &f.head.metadata;
         let mut s3 = Snapshot {
@@ -1020,11 +1021,24 @@ fn incremental_validation_blocks_backdated_writer_bypass_and_preserves_revert_pa
         allocate_list(t, &mut s3, &mut cp_list)?;
         f.io.put(&s3.manifest_list, &encode_list(&s3, &cp_list, [9; 16])?)?;
         let cp_next = t.with_snapshot(&s3)?;
+        let slow_io = Arc::new(Store {
+            files: Mutex::new(f.io.files.lock().unwrap().clone()),
+            ..Store::default()
+        });
+        let slow_cat = S3CasCatalog::new("s3://lake", slow_io)?;
+        let tbl_id = TableIdent::new(Namespace::single("db")?, "table")?;
+        let slow_opts = CommitOptions::new().with_strict_history_validation(true);
+        assert!(
+            slow_cat
+                .commit_table_from_loaded(&tbl_id, &f.head, &cp_next, &slow_opts)
+                .is_ok()
+        );
         f.commit(&cp_next)?;
     }
 
     // Valid `[P1-1]` revert #2 (`all_retained_from_parent == false` -> full-history):
-    // s4 directly re-attaches original `m1a_saved` from non-head ancestor `s1`.
+    // s4 directly re-attaches original `m1a_saved` from non-head ancestor `s1`, verified
+    // identically under `strict = false` and `strict = true`.
     let t = &f.head.metadata;
     let mut s_rev = Snapshot {
         snapshot_id: 4,
@@ -1044,6 +1058,583 @@ fn incremental_validation_blocks_backdated_writer_bypass_and_preserves_revert_pa
         &encode_list(&s_rev, &rev_list, [10; 16])?,
     )?;
     let rev_next = t.with_snapshot(&s_rev)?;
+    let slow_io = Arc::new(Store {
+        files: Mutex::new(f.io.files.lock().unwrap().clone()),
+        ..Store::default()
+    });
+    let slow_cat = S3CasCatalog::new("s3://lake", slow_io)?;
+    let tbl_id = TableIdent::new(Namespace::single("db")?, "table")?;
+    let slow_opts = CommitOptions::new().with_strict_history_validation(true);
+    assert!(
+        slow_cat
+            .commit_table_from_loaded(&tbl_id, &f.head, &rev_next, &slow_opts)
+            .is_ok()
+    );
     f.commit(&rev_next)?;
+    Ok(())
+}
+
+/// Differential Fast ≡ Slow (`strict_history_validation = false` vs `true`) test covering:
+/// 1. Exact multi-branch v2 -> v3 upgrade + replace + revert counterexample (`s1(v2, F1=None) ->
+///    dev:s2(F1=None), main:s3(v3, F1=Some(0)) -> main:s4(F4) -> main:s5(EXISTING F1=Some(0))`);
+/// 2. Seeded 60-step randomized multi-branch / schema-evolution / append / replace / revert /
+///    tamper state machine asserting `fast.is_ok() == slow.is_ok()` on every single step.
+#[test]
+fn multibranch_v2_to_v3_revert_and_seeded_fast_slow_differential_parity() -> Result<()> {
+    let io_fast = Arc::new(Store::default());
+    let cat_fast = S3CasCatalog::new("s3://lake", io_fast.clone())?;
+    let id = TableIdent::new(Namespace::single("db")?, "diff_table")?;
+    cat_fast.create_namespace(&id.namespace, BTreeMap::new())?;
+
+    // Start at v2 so `F1` has `first_row = None` on `s1` and `dev` (`s2`).
+    let v2_base = TableMetadata::new(
+        2,
+        "22222222-3333-4444-8555-666666666666",
+        ROOT,
+        1,
+        &[
+            Field::new(1, "id", "long", true),
+            Field::new(2, "drop_me", "string", false),
+        ],
+    )?;
+    cat_fast.create_table(&id, &v2_base)?;
+    let mut head = cat_fast.load_table(&id)?;
+
+    let put_both = |path: &str, bytes: &[u8]| -> Result<()> { io_fast.put(path, bytes) };
+
+    let commit_and_assert_parity =
+        |head: &mut LoadedTable, next: &TableMetadata, expect_ok: Option<bool>| -> Result<bool> {
+            // Snapshot exact store bytes before fast commit so slow oracle sees identical state.
+            let slow_io = Arc::new(Store {
+                files: Mutex::new(io_fast.files.lock().unwrap().clone()),
+                ..Store::default()
+            });
+            let slow_cat = S3CasCatalog::new("s3://lake", slow_io)?;
+            let fast_res =
+                cat_fast.commit_table_from_loaded(&id, head, next, &CommitOptions::default());
+            let slow_res = slow_cat.commit_table_from_loaded(
+                &id,
+                head,
+                next,
+                &CommitOptions::new().with_strict_history_validation(true),
+            );
+            assert_eq!(
+                fast_res.is_ok(),
+                slow_res.is_ok(),
+                "Fast ≡ Slow divergence!\n  fast={fast_res:?}\n  slow={slow_res:?}"
+            );
+            if let Some(want) = expect_ok {
+                assert_eq!(
+                    fast_res.is_ok(),
+                    want,
+                    "expected ok={want}, got fast={fast_res:?} slow={slow_res:?}"
+                );
+            }
+            if let Ok(new_head) = fast_res {
+                *head = new_head;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        };
+
+    // Helper: set branch ref (`main` or `dev`) to `snap_id` on a TableMetadata JSON.
+    let with_branch =
+        |base: &TableMetadata, snap: &Snapshot, branch: &str| -> Result<TableMetadata> {
+            if branch == "main" {
+                return base.with_snapshot(snap);
+            }
+            let mut j = base.json().clone();
+            if let Some(parent_id) = snap.parent_snapshot_id {
+                j["current-snapshot-id"] = json!(parent_id);
+                j["refs"]["main"]["snapshot-id"] = json!(parent_id);
+            }
+            let staged = TableMetadata::validate(j)?.with_snapshot(snap)?;
+            let mut out = staged.json().clone();
+            if let Some(main_id) = base.current().map(|s| s.snapshot_id) {
+                out["current-snapshot-id"] = json!(main_id);
+                out["refs"]["main"]["snapshot-id"] = json!(main_id);
+            }
+            out["refs"][branch] = json!({"snapshot-id": snap.snapshot_id, "type": "branch"});
+            TableMetadata::validate(out)
+        };
+
+    // s1 (v2, main): adds F1 (first_row = None).
+    let f1_v2 = Entry {
+        path: format!("{ROOT}/data/f1.parquet"),
+        size: 64,
+        count: 5,
+        snapshot: 1,
+        sequence: 1,
+        file_sequence: 1,
+        first_row: None,
+        ..Entry::default()
+    };
+    let s1 = Snapshot {
+        snapshot_id: 1,
+        sequence_number: 1,
+        timestamp_ms: 1,
+        parent_snapshot_id: None,
+        summary: [("operation".into(), "append".into())].into(),
+        schema_id: Some(0),
+        manifest_list: format!("{ROOT}/list-1"),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (m1, b1) = encode_manifest(
+        &head.metadata,
+        &s1,
+        format!("{ROOT}/m-1"),
+        std::slice::from_ref(&f1_v2),
+        &[],
+        [1; 16],
+    )?;
+    put_both(&m1.manifest_path, &b1)?;
+    put_both(
+        &s1.manifest_list,
+        &encode_list(&s1, std::slice::from_ref(&m1), [2; 16])?,
+    )?;
+    let next_s1 = head.metadata.with_snapshot(&s1)?;
+    commit_and_assert_parity(&mut head, &next_s1, Some(true))?;
+
+    // s2 (v2, branch `dev`, parent = s1): retains F1 (first_row = None) alongside F2.
+    let f2_v2 = Entry {
+        path: format!("{ROOT}/data/f2.parquet"),
+        size: 64,
+        count: 3,
+        snapshot: 2,
+        sequence: 2,
+        file_sequence: 2,
+        first_row: None,
+        ..Entry::default()
+    };
+    let s2 = Snapshot {
+        snapshot_id: 2,
+        sequence_number: 2,
+        timestamp_ms: 2,
+        parent_snapshot_id: Some(1),
+        summary: [("operation".into(), "append".into())].into(),
+        schema_id: Some(0),
+        manifest_list: format!("{ROOT}/list-2"),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (m2, b2) = encode_manifest(
+        &head.metadata,
+        &s2,
+        format!("{ROOT}/m-2"),
+        &[f2_v2],
+        &[],
+        [3; 16],
+    )?;
+    put_both(&m2.manifest_path, &b2)?;
+    let list_s2 = vec![m1.clone(), m2.clone()];
+    put_both(&s2.manifest_list, &encode_list(&s2, &list_s2, [4; 16])?)?;
+    let next_s2 = with_branch(&head.metadata, &s2, "dev")?;
+    commit_and_assert_parity(&mut head, &next_s2, Some(true))?;
+
+    // Upgrade table format v2 -> v3 (next-row-id = 0).
+    let mut v3_j = head.metadata.json().clone();
+    v3_j["format-version"] = json!(3);
+    v3_j["next-row-id"] = json!(0);
+    let v3_meta = TableMetadata::validate(v3_j)?;
+    commit_and_assert_parity(&mut head, &v3_meta, Some(true))?;
+
+    // s3 (v3, main, parent = s1): upgrades EXISTING F1 to first_row = Some(0) (alloc [0, 5)).
+    let mut f1_v3 = f1_v2.clone();
+    f1_v3.first_row = Some(0);
+    let mut s3 = Snapshot {
+        snapshot_id: 3,
+        sequence_number: 3,
+        timestamp_ms: 3,
+        parent_snapshot_id: Some(1),
+        summary: [("operation".into(), "replace".into())].into(),
+        schema_id: Some(0),
+        manifest_list: format!("{ROOT}/list-3"),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (m3, b3) = encode_manifest(
+        &head.metadata,
+        &s3,
+        format!("{ROOT}/m-3"),
+        std::slice::from_ref(&f1_v3),
+        &[],
+        [5; 16],
+    )?;
+    put_both(&m3.manifest_path, &b3)?;
+    let mut list_s3 = vec![m3];
+    allocate_list(&head.metadata, &mut s3, &mut list_s3)?;
+    put_both(&s3.manifest_list, &encode_list(&s3, &list_s3, [6; 16])?)?;
+    let next_s3 = head.metadata.with_snapshot(&s3)?;
+    commit_and_assert_parity(&mut head, &next_s3, Some(true))?;
+
+    // s4 (v3, main, parent = s3): replaces F1 with F4 (now heads = {s2(dev), s4(main)}; s1 & s3
+    // are non-head ancestors skipped by Tier 2b!).
+    let f4 = Entry {
+        path: format!("{ROOT}/data/f4.parquet"),
+        size: 64,
+        count: 4,
+        snapshot: 4,
+        sequence: 4,
+        file_sequence: 4,
+        ..Entry::default()
+    };
+    let mut s4 = Snapshot {
+        snapshot_id: 4,
+        sequence_number: 4,
+        timestamp_ms: 4,
+        parent_snapshot_id: Some(3),
+        summary: [("operation".into(), "replace".into())].into(),
+        schema_id: Some(0),
+        manifest_list: format!("{ROOT}/list-4"),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (m4, b4) = encode_manifest(
+        &head.metadata,
+        &s4,
+        format!("{ROOT}/m-4"),
+        std::slice::from_ref(&f4),
+        &[],
+        [7; 16],
+    )?;
+    put_both(&m4.manifest_path, &b4)?;
+    let mut list_s4 = vec![m4];
+    allocate_list(&head.metadata, &mut s4, &mut list_s4)?;
+    put_both(&s4.manifest_list, &encode_list(&s4, &list_s4, [8; 16])?)?;
+    let next_s4 = head.metadata.with_snapshot(&s4)?;
+    commit_and_assert_parity(&mut head, &next_s4, Some(true))?;
+
+    // Exact `[P1-1]` counterexample: s5 (v3, main, parent = s4) writes a NEW manifest with
+    // `EXISTING F1(Some(0))`. Sibling head `dev(s2)` holds `F1(None)` while skipped ancestor `s3`
+    // holds `F1(Some(0))`! Both Fast (Tier 2b -> fallback) and Slow (`strict = true`) MUST accept!
+    let mut s5 = Snapshot {
+        snapshot_id: 5,
+        sequence_number: 5,
+        timestamp_ms: 5,
+        parent_snapshot_id: Some(4),
+        summary: [("operation".into(), "replace".into())].into(),
+        schema_id: Some(0),
+        manifest_list: format!("{ROOT}/list-5"),
+        first_row_id: Some(head.metadata.next_row_id().unwrap()),
+        added_rows: Some(0),
+    };
+    let (m5, b5) = encode_manifest(
+        &head.metadata,
+        &s5,
+        format!("{ROOT}/m-5"),
+        std::slice::from_ref(&f1_v3),
+        &[],
+        [9; 16],
+    )?;
+    put_both(&m5.manifest_path, &b5)?;
+    let mut list_s5 = vec![m5];
+    allocate_list(&head.metadata, &mut s5, &mut list_s5)?;
+    put_both(&s5.manifest_list, &encode_list(&s5, &list_s5, [10; 16])?)?;
+    let next_s5 = head.metadata.with_snapshot(&s5)?;
+    commit_and_assert_parity(&mut head, &next_s5, Some(true))?;
+
+    // Evolve schema (DROP COLUMN `drop_me`) so all subsequent randomized commits also exercise
+    // `schemas.len() > 1` with `seed_writers` + Tier 2a / Tier 2b!
+    let mut drop_j = head.metadata.json().clone();
+    drop_j["schemas"].as_array_mut().unwrap().push(json!({
+        "type": "struct",
+        "schema-id": 1,
+        "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]
+    }));
+    drop_j["current-schema-id"] = json!(1);
+    commit_and_assert_parity(&mut head, &TableMetadata::validate(drop_j)?, Some(true))?;
+
+    // Seeded 60-step randomized multi-branch state machine asserting `Fast ≡ Slow` on every step.
+    let mut rng: u64 = 0x5EED_C11F_F100_0001;
+    let mut next_rand = || {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        rng >> 33
+    };
+    let mut main_list = list_s5;
+    let mut main_live: Vec<Entry> = vec![f1_v3.clone()];
+    let mut main_history: Vec<Entry> = vec![
+        f1_v3.clone(),
+        Entry {
+            first_row: Some(5),
+            ..f4
+        },
+    ];
+    let mut dev_head_id = 2i64;
+    let mut dev_list = list_s2;
+
+    for step in 0..60usize {
+        let choice = (next_rand() % 8) as usize;
+        let sid = 6 + step as i64;
+        let seq = 6 + step as u64;
+        let t = &head.metadata;
+        let main_id = t.current().unwrap().snapshot_id;
+
+        match choice {
+            // 0..=1: Pure append on `main` (Tier 2a)
+            0 | 1 => {
+                let mut s = Snapshot {
+                    snapshot_id: sid,
+                    sequence_number: seq,
+                    timestamp_ms: sid,
+                    parent_snapshot_id: Some(main_id),
+                    summary: [("operation".into(), "append".into())].into(),
+                    schema_id: Some(1),
+                    manifest_list: format!("{ROOT}/rnd-list-{step}-{sid}"),
+                    first_row_id: None,
+                    added_rows: None,
+                };
+                let start = t.next_row_id().unwrap();
+                let e = Entry {
+                    path: format!("{ROOT}/data/rnd-m-{step}-{sid}.parquet"),
+                    size: 64,
+                    count: 2,
+                    snapshot: sid,
+                    sequence: seq,
+                    file_sequence: seq,
+                    ..Entry::default()
+                };
+                let (m, b) = encode_manifest(
+                    t,
+                    &s,
+                    format!("{ROOT}/rnd-m-{step}-{sid}"),
+                    std::slice::from_ref(&e),
+                    &[],
+                    [step as u8; 16],
+                )?;
+                put_both(&m.manifest_path, &b)?;
+                let mut l = main_list.clone();
+                l.push(m);
+                allocate_list(t, &mut s, &mut l)?;
+                put_both(&s.manifest_list, &encode_list(&s, &l, [0xA1; 16])?)?;
+                let next = t.with_snapshot(&s)?;
+                if commit_and_assert_parity(&mut head, &next, Some(true))? {
+                    let mut rec = e;
+                    rec.first_row = Some(start);
+                    main_live.push(rec.clone());
+                    main_history.push(rec);
+                    main_list = l;
+                }
+            }
+            // 2: Compaction / replace on `main` (Tier 2b: replaces all live with 1 fresh file)
+            2 => {
+                let mut s = Snapshot {
+                    snapshot_id: sid,
+                    sequence_number: seq,
+                    timestamp_ms: sid,
+                    parent_snapshot_id: Some(main_id),
+                    summary: [("operation".into(), "replace".into())].into(),
+                    schema_id: Some(1),
+                    manifest_list: format!("{ROOT}/rnd-list-{step}-{sid}"),
+                    first_row_id: None,
+                    added_rows: None,
+                };
+                let start = t.next_row_id().unwrap();
+                let e = Entry {
+                    path: format!("{ROOT}/data/rnd-cmp-{step}-{sid}.parquet"),
+                    size: 128,
+                    count: 3,
+                    snapshot: sid,
+                    sequence: seq,
+                    file_sequence: seq,
+                    ..Entry::default()
+                };
+                let (m, b) = encode_manifest(
+                    t,
+                    &s,
+                    format!("{ROOT}/rnd-m-{step}-{sid}"),
+                    std::slice::from_ref(&e),
+                    &[],
+                    [step as u8; 16],
+                )?;
+                put_both(&m.manifest_path, &b)?;
+                let mut l = vec![m];
+                allocate_list(t, &mut s, &mut l)?;
+                put_both(&s.manifest_list, &encode_list(&s, &l, [0xA2; 16])?)?;
+                let next = t.with_snapshot(&s)?;
+                if commit_and_assert_parity(&mut head, &next, Some(true))? {
+                    let mut rec = e;
+                    rec.first_row = Some(start);
+                    main_live = vec![rec.clone()];
+                    main_history.push(rec);
+                    main_list = l;
+                }
+            }
+            // 3: Valid cherry-pick / revert of a historical `main` file (exercises Tier 2b
+            // fallback)
+            3 => {
+                let pick = main_history[(next_rand() as usize) % main_history.len()].clone();
+                let mut s = Snapshot {
+                    snapshot_id: sid,
+                    sequence_number: seq,
+                    timestamp_ms: sid,
+                    parent_snapshot_id: Some(main_id),
+                    summary: [("operation".into(), "replace".into())].into(),
+                    schema_id: Some(1),
+                    manifest_list: format!("{ROOT}/rnd-list-{step}-{sid}"),
+                    first_row_id: Some(t.next_row_id().unwrap()),
+                    added_rows: Some(0),
+                };
+                let (m, b) = encode_manifest(
+                    t,
+                    &s,
+                    format!("{ROOT}/rnd-m-{step}-{sid}"),
+                    std::slice::from_ref(&pick),
+                    &[],
+                    [step as u8; 16],
+                )?;
+                put_both(&m.manifest_path, &b)?;
+                let mut l = vec![m];
+                allocate_list(t, &mut s, &mut l)?;
+                put_both(&s.manifest_list, &encode_list(&s, &l, [0xA3; 16])?)?;
+                let next = t.with_snapshot(&s)?;
+                if commit_and_assert_parity(&mut head, &next, Some(true))? {
+                    main_live = vec![pick];
+                    main_list = l;
+                }
+            }
+            // 4: Valid append on sibling branch `dev` (keeps multi-branch `heads.len() == 2`)
+            4 => {
+                let mut s = Snapshot {
+                    snapshot_id: sid,
+                    sequence_number: seq,
+                    timestamp_ms: sid,
+                    parent_snapshot_id: Some(dev_head_id),
+                    summary: [("operation".into(), "append".into())].into(),
+                    schema_id: Some(1),
+                    manifest_list: format!("{ROOT}/rnd-dev-list-{step}-{sid}"),
+                    first_row_id: None,
+                    added_rows: None,
+                };
+                let e = Entry {
+                    path: format!("{ROOT}/data/rnd-dev-{step}-{sid}.parquet"),
+                    size: 64,
+                    count: 1,
+                    snapshot: sid,
+                    sequence: seq,
+                    file_sequence: seq,
+                    ..Entry::default()
+                };
+                let (m, b) = encode_manifest(
+                    t,
+                    &s,
+                    format!("{ROOT}/rnd-dev-m-{step}-{sid}"),
+                    &[e],
+                    &[],
+                    [step as u8; 16],
+                )?;
+                put_both(&m.manifest_path, &b)?;
+                let mut l = dev_list.clone();
+                l.push(m);
+                allocate_list(t, &mut s, &mut l)?;
+                put_both(&s.manifest_list, &encode_list(&s, &l, [0xA4; 16])?)?;
+                let next = with_branch(t, &s, "dev")?;
+                if commit_and_assert_parity(&mut head, &next, Some(true))? {
+                    dev_head_id = sid;
+                    dev_list = l;
+                }
+            }
+            // 5: Invalid forged EXISTING file (must be rejected by BOTH Fast and Slow)
+            5 => {
+                let forged = Entry {
+                    path: format!("{ROOT}/data/forged-{step}.parquet"),
+                    size: 64,
+                    count: 1,
+                    snapshot: 1,
+                    sequence: 1,
+                    file_sequence: 1,
+                    first_row: Some(0),
+                    ..Entry::default()
+                };
+                let mut s = Snapshot {
+                    snapshot_id: sid,
+                    sequence_number: seq,
+                    timestamp_ms: sid,
+                    parent_snapshot_id: Some(main_id),
+                    summary: [("operation".into(), "replace".into())].into(),
+                    schema_id: Some(1),
+                    manifest_list: format!("{ROOT}/rnd-forged-{step}-{sid}"),
+                    first_row_id: Some(t.next_row_id().unwrap()),
+                    added_rows: Some(0),
+                };
+                let (m, b) = encode_manifest(
+                    t,
+                    &s,
+                    format!("{ROOT}/rnd-forged-m-{step}-{sid}"),
+                    &[forged],
+                    &[],
+                    [step as u8; 16],
+                )?;
+                put_both(&m.manifest_path, &b)?;
+                let mut l = vec![m];
+                allocate_list(t, &mut s, &mut l)?;
+                put_both(&s.manifest_list, &encode_list(&s, &l, [0xA5; 16])?)?;
+                let next = t.with_snapshot(&s)?;
+                commit_and_assert_parity(&mut head, &next, Some(false))?;
+            }
+            // 6: Invalid tampered `first_row` on an existing historical/live file (must reject
+            // both)
+            6 => {
+                let mut bad = main_history[(next_rand() as usize) % main_history.len()].clone();
+                bad.first_row = Some(bad.first_row.unwrap_or(0) + 999);
+                let mut s = Snapshot {
+                    snapshot_id: sid,
+                    sequence_number: seq,
+                    timestamp_ms: sid,
+                    parent_snapshot_id: Some(main_id),
+                    summary: [("operation".into(), "replace".into())].into(),
+                    schema_id: Some(1),
+                    manifest_list: format!("{ROOT}/rnd-tamper-{step}-{sid}"),
+                    first_row_id: Some(t.next_row_id().unwrap()),
+                    added_rows: Some(0),
+                };
+                let (m, b) = encode_manifest(
+                    t,
+                    &s,
+                    format!("{ROOT}/rnd-tamper-m-{step}-{sid}"),
+                    &[bad],
+                    &[],
+                    [step as u8; 16],
+                )?;
+                put_both(&m.manifest_path, &b)?;
+                let mut l = vec![m];
+                allocate_list(t, &mut s, &mut l)?;
+                put_both(&s.manifest_list, &encode_list(&s, &l, [0xA6; 16])?)?;
+                let next = t.with_snapshot(&s)?;
+                commit_and_assert_parity(&mut head, &next, Some(false))?;
+            }
+            // 7: Valid manifest merge retaining existing live entries (Tier 2b)
+            _ => {
+                let mut s = Snapshot {
+                    snapshot_id: sid,
+                    sequence_number: seq,
+                    timestamp_ms: sid,
+                    parent_snapshot_id: Some(main_id),
+                    summary: [("operation".into(), "replace".into())].into(),
+                    schema_id: Some(1),
+                    manifest_list: format!("{ROOT}/rnd-merge-{step}-{sid}"),
+                    first_row_id: Some(t.next_row_id().unwrap()),
+                    added_rows: Some(0),
+                };
+                let (m, b) = encode_manifest(
+                    t,
+                    &s,
+                    format!("{ROOT}/rnd-merge-m-{step}-{sid}"),
+                    &main_live,
+                    &[],
+                    [step as u8; 16],
+                )?;
+                put_both(&m.manifest_path, &b)?;
+                let mut l = vec![m];
+                allocate_list(t, &mut s, &mut l)?;
+                put_both(&s.manifest_list, &encode_list(&s, &l, [0xA7; 16])?)?;
+                let next = t.with_snapshot(&s)?;
+                if commit_and_assert_parity(&mut head, &next, Some(true))? {
+                    main_list = l;
+                }
+            }
+        }
+    }
     Ok(())
 }

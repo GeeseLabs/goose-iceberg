@@ -1057,19 +1057,20 @@ impl AllocationHistory {
             let history = &mut data.allocations;
             if !published {
                 let previous = history.ancestor(&self.parents, snapshot);
-                history.check(previous, snapshot, &e.path, e.first_row)?;
                 let added = e.snapshot == snapshot.snapshot_id
                     && e.file_sequence == snapshot.sequence_number;
+                if !added {
+                    ensure!(
+                        previous.is_some(),
+                        "unpublished existing data file {}",
+                        e.path
+                    );
+                }
+                history.check(previous, snapshot, &e.path, e.first_row)?;
                 if added {
                     ensure!(
                         history.by_snapshot.is_empty(),
                         "reintroduced data file {}",
-                        e.path
-                    );
-                } else {
-                    ensure!(
-                        previous.is_some(),
-                        "unpublished existing data file {}",
                         e.path
                     );
                 }
