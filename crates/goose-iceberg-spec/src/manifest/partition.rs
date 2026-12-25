@@ -66,12 +66,13 @@ pub fn avro_partition_names<'a>(fields: impl IntoIterator<Item = (i32, &'a str)>
 pub(super) struct PartitionField<'a> {
     pub id: u64,
     pub schema: Value,
+    pub dropped_source: bool,
     name: &'a str,
     writer: &'a str,
     promoted: &'a str,
 }
 
-fn decimal_width(precision: u8) -> usize {
+pub(super) fn decimal_width(precision: u8) -> usize {
     // Minimal signed two's-complement width for the full precision.
     let bits = 128 - (10u128.pow(precision.into()) - 1).leading_zeros();
     (bits + 1).div_ceil(8) as usize
@@ -106,11 +107,12 @@ impl<'a> PartitionField<'a> {
                     .context("missing partition source-id")?,
             )?;
             let historical = table.historical_field(source_id)?;
-            let source = sources
+            let current_source = sources
                 .iter()
                 .find(|s| s.id == source_id)
-                .and_then(|s| s.field)
-                .unwrap_or(historical);
+                .and_then(|s| s.field);
+            let dropped_source = current_source.is_none();
+            let source = current_source.unwrap_or(historical);
             let name = string(f, "name")?;
             let id = number(f, "field-id")?;
             let transform = string(f, "transform")?.parse::<Transform>()?;
@@ -152,6 +154,7 @@ impl<'a> PartitionField<'a> {
             fields.push(Self {
                 id,
                 schema,
+                dropped_source,
                 name,
                 writer,
                 promoted,
@@ -160,7 +163,7 @@ impl<'a> PartitionField<'a> {
         Ok(fields)
     }
 
-    fn literal(&self, value: &Datum) -> Result<Literal> {
+    fn literal(&self, value: &Datum, avro_decimal_precision: Option<u8>) -> Result<Literal> {
         use Literal::*;
         let Datum::Union(_, value) = value else {
             anyhow::bail!("expected optional partition value")
@@ -169,9 +172,11 @@ impl<'a> PartitionField<'a> {
             (_, Datum::Null) => Null,
             ("int", Datum::Int(n)) if self.promoted == "long" => Long((*n).into()),
             ("int", Datum::Int(n)) => Int(*n),
+            ("long", Datum::Int(n)) if self.dropped_source => Long((*n).into()),
             ("long", Datum::Long(n)) => Long(*n),
             ("float", Datum::Float(x)) if self.promoted == "double" => Double((*x).into()),
             ("float", Datum::Float(x)) => Float(*x),
+            ("double", Datum::Float(x)) if self.dropped_source => Double((*x).into()),
             ("double", Datum::Double(x)) => Double(*x),
             ("date", Datum::Int(n) | Datum::Date(n)) => Date(*n),
             ("time", Datum::Long(n) | Datum::TimeMicros(n)) => Time(*n),
@@ -183,8 +188,8 @@ impl<'a> PartitionField<'a> {
             (
                 "timestamp_ns",
                 Datum::Long(n) | Datum::TimestampNanos(n) | Datum::LocalTimestampNanos(n),
-            ) => Timestamp(*n),
-            ("timestamptz_ns", Datum::Long(n) | Datum::TimestampNanos(n)) => Timestamp(*n),
+            ) => TimestampNanos(*n),
+            ("timestamptz_ns", Datum::Long(n) | Datum::TimestampNanos(n)) => TimestampNanos(*n),
             ("boolean", Datum::Boolean(v)) => Boolean(*v),
             ("string", Datum::String(s)) => String(s.clone()),
             ("binary", Datum::Bytes(b)) => Binary(b.clone()),
@@ -197,7 +202,8 @@ impl<'a> PartitionField<'a> {
                 Fixed(bytes.clone())
             }
             (ty, Datum::Decimal(d)) => {
-                let (p, _) = decimal_type(ty).context("unexpected decimal")?;
+                let (target_p, _) = decimal_type(ty).context("unexpected decimal")?;
+                let p = avro_decimal_precision.unwrap_or(target_p);
                 let bytes = Vec::<u8>::try_from(d)?;
                 ensure!(bytes.len() == decimal_width(p), "incorrect decimal width");
                 let mut signed = [if bytes[0] & 128 == 0 { 0 } else { 255 }; 16];
@@ -235,7 +241,7 @@ pub(super) fn writer_schema(fields: Vec<PartitionField<'_>>) -> Vec<Value> {
 pub(super) fn read(
     datum: &mut Datum,
     fields: &[PartitionField<'_>],
-    r102_names: &BTreeMap<u64, String>,
+    r102: &R102Info,
 ) -> Result<BTreeMap<String, Literal>> {
     fn member<'a>(record: &'a mut Datum, key: &str) -> Result<&'a mut Datum> {
         let Datum::Record(items) = record else {
@@ -256,12 +262,14 @@ pub(super) fn read(
     fields
         .iter()
         .map(|f| {
-            let key = r102_names
+            let key = r102
+                .names
                 .get(&f.id)
                 .map(String::as_str)
                 .context("missing partition field in Avro schema")?;
             let value = items.get(key).context("missing partition value")?;
-            Ok((f.name.to_owned(), f.literal(value)?))
+            let avro_p = r102.decimal_precisions.get(&f.id).copied();
+            Ok((f.name.to_owned(), f.literal(value, avro_p)?))
         })
         .collect()
 }
@@ -279,14 +287,15 @@ pub(super) fn write(
         match (f.writer, v) {
             (_, Null) => (),
             ("int", Int(n)) | ("date", Date(n)) => body.long(i64::from(*n) as u64),
+            ("long", Int(n)) => body.long(i64::from(*n) as u64),
             ("long", Long(n))
             | ("time", Time(n))
-            | ("timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns", Timestamp(n)) => {
-                body.long(*n as u64)
-            }
+            | ("timestamp" | "timestamptz", Timestamp(n))
+            | ("timestamp_ns" | "timestamptz_ns", TimestampNanos(n)) => body.long(*n as u64),
             ("string", String(s)) => body.string(s),
             ("boolean", Boolean(v)) => body.0.push(u8::from(*v)),
             ("float", Float(x)) => body.0.extend(x.to_le_bytes()),
+            ("double", Float(x)) => body.0.extend(f64::from(*x).to_le_bytes()),
             ("double", Double(x)) => body.0.extend(x.to_le_bytes()),
             ("binary", Binary(bytes)) => {
                 body.long(bytes.len() as u64);

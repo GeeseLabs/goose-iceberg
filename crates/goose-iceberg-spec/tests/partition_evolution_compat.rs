@@ -612,9 +612,12 @@ fn v3_timestamp_ns_and_timestamptz_ns_identity_partitions_roundtrip() -> Result<
         partition: BTreeMap::from([
             (
                 "ts_local_ns".to_owned(),
-                Literal::Timestamp(1_700_000_000_123_456_789),
+                Literal::TimestampNanos(1_700_000_000_123_456_789),
             ),
-            ("ts_utc_ns".to_owned(), Literal::Timestamp(-1_000_000_001)),
+            (
+                "ts_utc_ns".to_owned(),
+                Literal::TimestampNanos(-1_000_000_001),
+            ),
         ]),
         count: 2,
         size: 512,
@@ -628,7 +631,7 @@ fn v3_timestamp_ns_and_timestamptz_ns_identity_partitions_roundtrip() -> Result<
         spec_id: 0,
         partition: BTreeMap::from([
             ("ts_local_ns".to_owned(), Literal::Null),
-            ("ts_utc_ns".to_owned(), Literal::Timestamp(0)),
+            ("ts_utc_ns".to_owned(), Literal::TimestampNanos(0)),
         ]),
         count: 1,
         size: 256,
@@ -1080,5 +1083,660 @@ fn avro_escaping_logical_type_matrix_empty_r102_and_promoted_drop() -> Result<()
             "bad logical-type / missing-r102 case {sid} must fail closed"
         );
     }
+    Ok(())
+}
+
+/// `[P0-A]` + `[P0-B]`: Iceberg v3 `timestamp_ns`/`timestamptz_ns` temporal transforms,
+/// distinct `Literal::TimestampNanos(i64)` type boundary, official Appendix B Murmur3 vectors,
+/// negative pre-1970 Euclidean floor division, and `TableMetadata` partition/sort validation.
+#[test]
+fn v3_timestamp_ns_transforms_appendix_b_and_type_boundary() -> Result<()> {
+    use goose_iceberg_spec::decode_bound;
+    use goose_iceberg_spec::encode_bound;
+    use goose_iceberg_spec::transform::hash;
+
+    // Type boundary: microseconds and nanoseconds are distinct literals even with identical i64.
+    assert_ne!(Literal::Timestamp(1_000), Literal::TimestampNanos(1_000));
+    assert_eq!(
+        Literal::TimestampNanos(1_000),
+        Literal::TimestampNanos(1_000)
+    );
+
+    // `[P0-A]`: Year/Month/Day/Hour support both `timestamp_ns` and `timestamptz_ns`.
+    for ty in ["timestamp_ns", "timestamptz_ns"] {
+        let it = goose_iceberg_spec::IcebergType::Primitive(ty.to_owned());
+        for t in [
+            Transform::Identity,
+            Transform::Year,
+            Transform::Month,
+            Transform::Day,
+            Transform::Hour,
+            Transform::Bucket(16),
+            Transform::Void,
+        ] {
+            assert!(t.supports(&it), "{t:?} must support {ty}");
+        }
+        assert_eq!(Transform::Day.result_type(&it)?, "date");
+        assert_eq!(Transform::Year.result_type(&it)?, "int");
+        assert_eq!(Transform::Month.result_type(&it)?, "int");
+        assert_eq!(Transform::Hour.result_type(&it)?, "int");
+    }
+
+    // Valid Iceberg v3 TableMetadata with `day(ts_ns)`, `hour(ts_utc_ns)`, `year(ts_ns)`,
+    // `month(ts_utc_ns)` partition & sort fields must validate cleanly.
+    let base = TableMetadata::new(
+        3,
+        "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+        "s3://bucket/ts-ns-part",
+        1_000,
+        &[
+            Field::new(1, "id", "long", true),
+            Field::new(2, "ts_ns", "timestamp_ns", false),
+            Field::new(3, "ts_utc_ns", "timestamptz_ns", false),
+        ],
+    )?;
+    let mut j = base.json().clone();
+    j["partition-specs"] = json!([{
+        "spec-id": 0,
+        "fields": [
+            {"source-id": 2, "field-id": 1000, "name": "ts_day", "transform": "day"},
+            {"source-id": 3, "field-id": 1001, "name": "ts_hour", "transform": "hour"},
+            {"source-id": 2, "field-id": 1002, "name": "ts_month", "transform": "month"},
+            {"source-id": 3, "field-id": 1003, "name": "ts_year", "transform": "year"}
+        ]
+    }]);
+    j["default-spec-id"] = json!(0);
+    j["last-partition-id"] = json!(1003);
+    j["sort-orders"] = json!([{
+        "order-id": 1,
+        "fields": [
+            {"source-id": 2, "transform": "day", "direction": "asc", "null-order": "nulls-first"},
+            {"source-id": 3, "transform": "hour", "direction": "desc", "null-order": "nulls-last"}
+        ]
+    }]);
+    j["default-sort-order-id"] = json!(1);
+    let _validated = TableMetadata::validate(j)?;
+
+    // `[P0-B]`: Official Iceberg v3 Spec Appendix B Note 3 (`BucketTimestampNano`) vectors:
+    // 2017-11-16T22:31:08 = 1_510_871_468_000_000_000 ns -> microsecond floor hash = -2047944441
+    let ns_exact = Literal::TimestampNanos(1_510_871_468_000_000_000);
+    assert_eq!(hash(&ns_exact)? as i32, -2_047_944_441);
+    assert_eq!(Transform::Bucket(16).apply(&ns_exact)?, Literal::Int(7));
+    // 2017-11-16T22:31:08.000001001 = 1_510_871_468_000_001_001 ns -> -1207196810, bucket[16]=6
+    let ns_sub = Literal::TimestampNanos(1_510_871_468_000_001_001);
+    assert_eq!(hash(&ns_sub)? as i32, -1_207_196_810);
+    assert_eq!(Transform::Bucket(16).apply(&ns_sub)?, Literal::Int(6));
+    // Pre-1970 negative nanosecond floor division: (-1_500).div_euclid(1_000) == -2
+    assert_eq!(
+        hash(&Literal::TimestampNanos(-1_500))? as i32,
+        -1_438_076_027
+    );
+    assert_eq!(
+        hash(&Literal::TimestampNanos(-1_500))?,
+        hash(&Literal::Timestamp(-2))?
+    );
+    assert_eq!(
+        hash(&Literal::TimestampNanos(-1))?,
+        hash(&Literal::Timestamp(-1))?
+    );
+
+    // Temporal transforms on `TimestampNanos`: 2023-11-14T22:13:20.000000000Z = 1_700_000_000s
+    let t_ns = Literal::TimestampNanos(1_700_000_000_123_456_789);
+    let t_us = Literal::Timestamp(1_700_000_000_123_456);
+    assert_eq!(Transform::Day.apply(&t_ns)?, Literal::Date(19_675));
+    assert_eq!(Transform::Day.apply(&t_ns)?, Transform::Day.apply(&t_us)?);
+    assert_eq!(Transform::Hour.apply(&t_ns)?, Transform::Hour.apply(&t_us)?);
+    assert_eq!(
+        Transform::Month.apply(&t_ns)?,
+        Transform::Month.apply(&t_us)?
+    );
+    assert_eq!(Transform::Year.apply(&t_ns)?, Transform::Year.apply(&t_us)?);
+
+    // Pre-1970 negative nanosecond temporal transforms (-1 ns = 1969-12-31T23:59:59.999999999).
+    let pre_epoch_ns = Literal::TimestampNanos(-1);
+    assert_eq!(Transform::Day.apply(&pre_epoch_ns)?, Literal::Date(-1));
+    assert_eq!(Transform::Hour.apply(&pre_epoch_ns)?, Literal::Int(-1));
+    assert_eq!(Transform::Month.apply(&pre_epoch_ns)?, Literal::Int(-1));
+    assert_eq!(Transform::Year.apply(&pre_epoch_ns)?, Literal::Int(-1));
+
+    // Defaults & Appendix D single-value bounds keep Timestamp vs TimestampNanos distinct.
+    let mut f_ns = Field::new(10, "t", "timestamp_ns", true);
+    f_ns.initial_default = json!("1970-01-01T00:00:00.000000001");
+    assert_eq!(f_ns.default_literal()?, Literal::TimestampNanos(1));
+    let mut f_utc_ns = Field::new(11, "tu", "timestamptz_ns", true);
+    f_utc_ns.initial_default = json!("1969-12-31T23:59:59.999999999Z");
+    assert_eq!(f_utc_ns.default_literal()?, Literal::TimestampNanos(-1));
+
+    let bound_bytes = encode_bound(&Literal::TimestampNanos(-1_500)).unwrap();
+    assert_eq!(
+        decode_bound(&bound_bytes, "timestamp_ns"),
+        Some(Literal::TimestampNanos(-1_500))
+    );
+    assert_eq!(
+        decode_bound(&bound_bytes, "timestamptz_ns"),
+        Some(Literal::TimestampNanos(-1_500))
+    );
+    assert_eq!(
+        decode_bound(&bound_bytes, "timestamp"),
+        Some(Literal::Timestamp(-1_500))
+    );
+
+    // Cross-unit partition write mismatch (micros literal into `timestamp_ns` field) fails closed!
+    let mut ns_tbl_j = TableMetadata::new(
+        3,
+        "88888888-9999-4aaa-8bbb-cccccccccccc",
+        "s3://bucket/ts-mismatch",
+        1_000,
+        &[
+            Field::new(1, "id", "long", true),
+            Field::new(2, "ts_ns", "timestamp_ns", false),
+        ],
+    )?
+    .json()
+    .clone();
+    ns_tbl_j["partition-specs"] = json!([{
+        "spec-id": 0,
+        "fields": [{"source-id": 2, "field-id": 1000, "name": "ts_ns", "transform": "identity"}]
+    }]);
+    ns_tbl_j["default-spec-id"] = json!(0);
+    ns_tbl_j["last-partition-id"] = json!(1000);
+    let ns_tbl = TableMetadata::validate(ns_tbl_j)?;
+    let snap = empty_snap(1, None, 1, 0, "s3://bucket/ts-mismatch/metadata/l1.avro");
+    let wrong_unit = Entry {
+        path: "s3://bucket/ts-mismatch/data/f1.parquet".into(),
+        spec_id: 0,
+        partition: BTreeMap::from([("ts_ns".into(), Literal::Timestamp(42))]),
+        count: 1,
+        size: 64,
+        snapshot: 1,
+        sequence: 1,
+        file_sequence: 1,
+        ..Entry::default()
+    };
+    assert!(
+        manifest::encode_manifest(
+            &ns_tbl,
+            &snap,
+            "s3://bucket/ts-mismatch/metadata/m1.avro".into(),
+            &[wrong_unit],
+            &[],
+            [0x55; 16],
+        )
+        .is_err(),
+        "microsecond Literal::Timestamp must be rejected for timestamp_ns partition field"
+    );
+    Ok(())
+}
+
+/// `[P1-C]`: `manifest::raw::{encode_manifest, decode_manifest}` fail closed on `r102`
+/// `field-id < 1000`, duplicate `field-id`, duplicate `avro_name`, malformed non-integer
+/// `"field-id"`, and missing `"field-id"` in v2/v3 manifests.
+#[test]
+fn raw_manifest_enforces_r102_partition_field_ids() -> Result<()> {
+    use goose_iceberg_spec::manifest::raw::decode_manifest as decode_raw_manifest;
+
+    // 1. encode_manifest rejects field_id < 1000, duplicate field_id, and duplicate avro_name.
+    for (label, specs) in [
+        (
+            "field_id < 1000",
+            vec![RawPartitionFieldSpec {
+                avro_name: "p".into(),
+                field_id: 999,
+                avro_type: json!("int"),
+            }],
+        ),
+        (
+            "duplicate field_id",
+            vec![
+                RawPartitionFieldSpec {
+                    avro_name: "p1".into(),
+                    field_id: 1000,
+                    avro_type: json!("int"),
+                },
+                RawPartitionFieldSpec {
+                    avro_name: "p2".into(),
+                    field_id: 1000,
+                    avro_type: json!("int"),
+                },
+            ],
+        ),
+        (
+            "duplicate avro_name",
+            vec![
+                RawPartitionFieldSpec {
+                    avro_name: "p1".into(),
+                    field_id: 1000,
+                    avro_type: json!("int"),
+                },
+                RawPartitionFieldSpec {
+                    avro_name: "p1".into(),
+                    field_id: 1001,
+                    avro_type: json!("int"),
+                },
+            ],
+        ),
+    ] {
+        assert!(
+            encode_raw_manifest(&[], &specs, 3, &[("format-version", "3".into())]).is_err(),
+            "encode_manifest must reject {label}"
+        );
+    }
+
+    // Helper to synthesize a raw Avro OCF manifest with arbitrary `r102` schema JSON.
+    let make_ocf = |r102_fields: Value, format_version: &str| -> Result<Vec<u8>> {
+        let avro_schema = json!({
+            "type": "record",
+            "name": "manifest_entry",
+            "fields": [
+                {"field-id": 0, "name": "status", "type": "int"},
+                {"field-id": 2, "name": "data_file", "type": {
+                    "type": "record",
+                    "name": "r2",
+                    "fields": [
+                        {"field-id": 100, "name": "file_path", "type": "string"},
+                        {"field-id": 101, "name": "file_format", "type": "string"},
+                        {"field-id": 102, "name": "partition", "type": {
+                            "type": "record",
+                            "name": "r102",
+                            "fields": r102_fields
+                        }},
+                        {"field-id": 103, "name": "record_count", "type": "long"},
+                        {"field-id": 104, "name": "file_size_in_bytes", "type": "long"}
+                    ]
+                }}
+            ]
+        });
+        let parsed = apache_avro::Schema::parse_str(&avro_schema.to_string())?;
+        let mut writer = apache_avro::Writer::new(&parsed, Vec::new())?;
+        writer.add_user_metadata("format-version".to_owned(), format_version.as_bytes())?;
+        Ok(writer.into_inner()?)
+    };
+
+    for (label, r102_fields, ver) in [
+        (
+            "field-id < 1000",
+            json!([{"name": "p", "field-id": 500, "type": ["null", "int"], "default": null}]),
+            "3",
+        ),
+        (
+            "duplicate field-id",
+            json!([
+                {"name": "p1", "field-id": 1000, "type": ["null", "int"], "default": null},
+                {"name": "p2", "field-id": 1000, "type": ["null", "int"], "default": null}
+            ]),
+            "3",
+        ),
+        (
+            "non-integer string field-id",
+            json!([{"name": "p", "field-id": "1000", "type": ["null", "int"], "default": null}]),
+            "2",
+        ),
+        (
+            "missing field-id in v2",
+            json!([{"name": "p", "type": ["null", "int"], "default": null}]),
+            "2",
+        ),
+        (
+            "missing field-id in v3",
+            json!([{"name": "p", "type": ["null", "int"], "default": null}]),
+            "3",
+        ),
+    ] {
+        let bytes = make_ocf(r102_fields, ver)?;
+        assert!(
+            decode_raw_manifest(&bytes).is_err(),
+            "decode_manifest must reject {label}"
+        );
+    }
+
+    // v1 manifest omitting `field-id` remains accepted for backwards compatibility.
+    let v1_ok = make_ocf(
+        json!([{"name": "p", "type": ["null", "int"], "default": null}]),
+        "1",
+    )?;
+    assert!(decode_raw_manifest(&v1_ok)?.1.is_empty());
+    Ok(())
+}
+
+/// `[P1-D]`: Type promotion (`int -> long`, `float -> double`, `decimal(9, 2) -> decimal(18, 2)`)
+/// followed by `DROP COLUMN` allows decoding external manifests carrying pre-promotion `r102`
+/// physical types AND encoding pre-promotion `Entry` literals losslessly without failing.
+#[test]
+fn type_promotion_plus_drop_column_decode_and_encode_widening() -> Result<()> {
+    // Schema 0: int / float / decimal(9, 2) + keep
+    let s0 = TableMetadata::new(
+        3,
+        "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+        "s3://bucket/promo-drop",
+        1_000,
+        &[
+            Field::new(1, "keep", "long", true),
+            Field::new(2, "k_int", "int", false),
+            Field::new(3, "k_flt", "float", false),
+            Field::new(4, "k_dec", "decimal(9,2)", false),
+        ],
+    )?;
+    let mut j = s0.json().clone();
+    j["partition-specs"] = json!([{
+        "spec-id": 0,
+        "fields": [
+            {"source-id": 2, "field-id": 1000, "name": "k_int", "transform": "identity"},
+            {"source-id": 3, "field-id": 1001, "name": "k_flt", "transform": "identity"},
+            {"source-id": 4, "field-id": 1002, "name": "k_dec", "transform": "identity"}
+        ]
+    }]);
+    j["default-spec-id"] = json!(0);
+    j["last-partition-id"] = json!(1002);
+    // Schema 1: promote int->long, float->double, decimal(9,2)->decimal(18,2).
+    // Schema 2: DROP COLUMN k_int, k_flt, k_dec.
+    j["schemas"] = json!([
+        j["schemas"][0],
+        {
+            "type": "struct",
+            "schema-id": 1,
+            "fields": [
+                {"id": 1, "name": "keep", "required": true, "type": "long"},
+                {"id": 2, "name": "k_int", "required": false, "type": "long"},
+                {"id": 3, "name": "k_flt", "required": false, "type": "double"},
+                {"id": 4, "name": "k_dec", "required": false, "type": "decimal(18,2)"}
+            ]
+        },
+        {
+            "type": "struct",
+            "schema-id": 2,
+            "fields": [
+                {"id": 1, "name": "keep", "required": true, "type": "long"}
+            ]
+        }
+    ]);
+    j["current-schema-id"] = json!(2);
+    let table = TableMetadata::validate(j)?;
+
+    // 1. Decode an external manifest written under schema 2 (after DROP COLUMN) whose `r102`
+    //    retained pre-promotion physical types (`int`, `float`, `fixed[4] decimal(9,2)`).
+    let mut snap1 = empty_snap(1, None, 1, 0, "s3://bucket/promo-drop/metadata/list-1.avro");
+    snap1.schema_id = Some(2);
+    let dec_neg = (-12_345i128).to_be_bytes()[12..].to_vec(); // 4-byte fixed for decimal(9,2)
+    let raw_bytes = encode_raw_manifest(
+        &[RawManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: None,
+            data_file: RawDataFile {
+                content: 0,
+                file_path: "s3://bucket/promo-drop/data/ext.parquet".into(),
+                file_format: "PARQUET".into(),
+                partition: vec![
+                    ("k_int".into(), RawPartitionValue::Int(-7)),
+                    ("k_flt".into(), RawPartitionValue::Float(1.5)),
+                    ("k_dec".into(), RawPartitionValue::Fixed(dec_neg)),
+                ],
+                record_count: 3,
+                file_size_in_bytes: 128,
+                ..RawDataFile::default()
+            },
+        }],
+        &[
+            RawPartitionFieldSpec {
+                avro_name: "k_int".into(),
+                field_id: 1000,
+                avro_type: json!("int"),
+            },
+            RawPartitionFieldSpec {
+                avro_name: "k_flt".into(),
+                field_id: 1001,
+                avro_type: json!("float"),
+            },
+            RawPartitionFieldSpec {
+                avro_name: "k_dec".into(),
+                field_id: 1002,
+                avro_type: json!({
+                    "type": "fixed",
+                    "name": "dec9",
+                    "size": 4,
+                    "logicalType": "decimal",
+                    "precision": 9,
+                    "scale": 2
+                }),
+            },
+        ],
+        3,
+        &[
+            ("schema", table.schema().to_string()),
+            ("schema-id", "2".into()),
+            (
+                "partition-spec",
+                table.json()["partition-specs"][0]["fields"].to_string(),
+            ),
+            ("partition-spec-id", "0".into()),
+            ("format-version", "3".into()),
+            ("content", "data".into()),
+        ],
+    )?;
+    let mf1 = manifest::ManifestFile {
+        manifest_path: "s3://bucket/promo-drop/metadata/m-1.avro".into(),
+        manifest_length: raw_bytes.len() as u64,
+        partition_spec_id: 0,
+        content: 0,
+        sequence_number: 1,
+        min_sequence_number: 1,
+        added_snapshot_id: 1,
+        added_files_count: 1,
+        existing_files_count: 0,
+        deleted_files_count: 0,
+        added_rows_count: 3,
+        existing_rows_count: 0,
+        deleted_rows_count: 0,
+        first_row_id: Some(0),
+        partitions: None,
+        key_metadata: None,
+    };
+    snap1.first_row_id = Some(0);
+    snap1.added_rows = Some(3);
+    let dec1 = manifest::decode_manifest_one(&table, &snap1, &mf1, &raw_bytes)?;
+    assert_eq!(
+        dec1.entries[0].partition.get("k_int"),
+        Some(&Literal::Long(-7))
+    );
+    assert_eq!(
+        dec1.entries[0].partition.get("k_flt"),
+        Some(&Literal::Double(1.5))
+    );
+    assert_eq!(
+        dec1.entries[0].partition.get("k_dec"),
+        Some(&Literal::Decimal(-12_345))
+    );
+
+    // 2. Encode pre-promotion Entry literals (`Int`, `Float`, `Decimal`) under schema 2 (dropped,
+    //    resolving to promoted `long`/`double`/`decimal(18,2)`) -> lossless widening round-trip!
+    let mut snap2 = empty_snap(2, None, 2, 0, "s3://bucket/promo-drop/metadata/list-2.avro");
+    snap2.schema_id = Some(2);
+    snap2.first_row_id = Some(0);
+    snap2.added_rows = Some(2);
+    let pre_promo_entry = Entry {
+        path: "s3://bucket/promo-drop/data/rewritten.parquet".into(),
+        spec_id: 0,
+        partition: BTreeMap::from([
+            ("k_int".into(), Literal::Int(42)),
+            ("k_flt".into(), Literal::Float(-0.0)),
+            ("k_dec".into(), Literal::Decimal(-98_765)),
+        ]),
+        count: 2,
+        size: 256,
+        snapshot: 2,
+        sequence: 2,
+        file_sequence: 2,
+        ..Entry::default()
+    };
+    let (mf2, mfb2) = manifest::encode_manifest(
+        &table,
+        &snap2,
+        "s3://bucket/promo-drop/metadata/m-2.avro".into(),
+        &[pre_promo_entry],
+        &[],
+        [0x66; 16],
+    )?;
+    let mut list2 = vec![mf2];
+    snap2.first_row_id = None;
+    snap2.added_rows = None;
+    manifest::allocate_list(&table, &mut snap2, &mut list2)?;
+    let dec2 = manifest::decode_manifest_one(&table, &snap2, &list2[0], &mfb2)?;
+    assert_eq!(
+        dec2.entries[0].partition.get("k_int"),
+        Some(&Literal::Long(42))
+    );
+    assert_eq!(
+        dec2.entries[0].partition.get("k_flt"),
+        Some(&Literal::Double(-0.0))
+    );
+    assert_eq!(
+        dec2.entries[0].partition.get("k_dec"),
+        Some(&Literal::Decimal(-98_765))
+    );
+
+    // 3. Fail-closed decimal widening guards: (a) `precision < scale` (e.g. `decimal(1, 2)` on
+    //    `decimal(18, 2)`) MUST fail even on NULL partition values; (b) `fixed[4] decimal(9, 2)`
+    //    overflowing `10^9` (`0x7fffffff = 2_147_483_647`) MUST fail against the Avro schema's
+    //    `actual_p = 9`, not promoted `p = 18`!
+    let bad_p_lt_s = encode_raw_manifest(
+        &[RawManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: None,
+            data_file: RawDataFile {
+                content: 0,
+                file_path: "s3://bucket/promo-drop/data/bad-ps.parquet".into(),
+                file_format: "PARQUET".into(),
+                partition: vec![
+                    ("k_int".into(), RawPartitionValue::Null),
+                    ("k_flt".into(), RawPartitionValue::Null),
+                    ("k_dec".into(), RawPartitionValue::Null),
+                ],
+                record_count: 1,
+                file_size_in_bytes: 64,
+                ..RawDataFile::default()
+            },
+        }],
+        &[
+            RawPartitionFieldSpec {
+                avro_name: "k_int".into(),
+                field_id: 1000,
+                avro_type: json!("int"),
+            },
+            RawPartitionFieldSpec {
+                avro_name: "k_flt".into(),
+                field_id: 1001,
+                avro_type: json!("float"),
+            },
+            RawPartitionFieldSpec {
+                avro_name: "k_dec".into(),
+                field_id: 1002,
+                avro_type: json!({
+                    "type": "fixed",
+                    "name": "bad_dec_p1_s2",
+                    "size": 1,
+                    "logicalType": "decimal",
+                    "precision": 1,
+                    "scale": 2
+                }),
+            },
+        ],
+        3,
+        &[
+            ("schema", table.schema().to_string()),
+            ("schema-id", "2".into()),
+            (
+                "partition-spec",
+                table.json()["partition-specs"][0]["fields"].to_string(),
+            ),
+            ("partition-spec-id", "0".into()),
+            ("format-version", "3".into()),
+            ("content", "data".into()),
+        ],
+    )?;
+    let mut bad_mf = mf1.clone();
+    bad_mf.manifest_length = bad_p_lt_s.len() as u64;
+    bad_mf.added_rows_count = 1;
+    let mut bad_snap = snap1.clone();
+    bad_snap.added_rows = Some(1);
+    assert!(
+        manifest::decode_manifest_one(&table, &bad_snap, &bad_mf, &bad_p_lt_s).is_err(),
+        "decimal with precision < scale must be rejected even on NULL values"
+    );
+
+    let overflow_dec9 = encode_raw_manifest(
+        &[RawManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: None,
+            data_file: RawDataFile {
+                content: 0,
+                file_path: "s3://bucket/promo-drop/data/overflow-dec9.parquet".into(),
+                file_format: "PARQUET".into(),
+                partition: vec![
+                    ("k_int".into(), RawPartitionValue::Int(1)),
+                    ("k_flt".into(), RawPartitionValue::Float(1.0)),
+                    (
+                        "k_dec".into(),
+                        RawPartitionValue::Fixed(vec![0x7f, 0xff, 0xff, 0xff]),
+                    ),
+                ],
+                record_count: 1,
+                file_size_in_bytes: 64,
+                ..RawDataFile::default()
+            },
+        }],
+        &[
+            RawPartitionFieldSpec {
+                avro_name: "k_int".into(),
+                field_id: 1000,
+                avro_type: json!("int"),
+            },
+            RawPartitionFieldSpec {
+                avro_name: "k_flt".into(),
+                field_id: 1001,
+                avro_type: json!("float"),
+            },
+            RawPartitionFieldSpec {
+                avro_name: "k_dec".into(),
+                field_id: 1002,
+                avro_type: json!({
+                    "type": "fixed",
+                    "name": "dec9_ovf",
+                    "size": 4,
+                    "logicalType": "decimal",
+                    "precision": 9,
+                    "scale": 2
+                }),
+            },
+        ],
+        3,
+        &[
+            ("schema", table.schema().to_string()),
+            ("schema-id", "2".into()),
+            (
+                "partition-spec",
+                table.json()["partition-specs"][0]["fields"].to_string(),
+            ),
+            ("partition-spec-id", "0".into()),
+            ("format-version", "3".into()),
+            ("content", "data".into()),
+        ],
+    )?;
+    bad_mf.manifest_length = overflow_dec9.len() as u64;
+    let ovf_err = match manifest::decode_manifest_one(&table, &bad_snap, &bad_mf, &overflow_dec9) {
+        Ok(_) => panic!("payload exceeding Avro actual_p=9 must fail with decimal overflow"),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        ovf_err.contains("decimal overflow"),
+        "payload exceeding Avro actual_p=9 must fail with decimal overflow, got: {ovf_err}"
+    );
     Ok(())
 }

@@ -57,6 +57,7 @@ use arrow_array::RecordBatchOptions;
 use arrow_array::StringArray;
 use arrow_array::Time64MicrosecondArray;
 use arrow_array::TimestampMicrosecondArray;
+use arrow_array::TimestampNanosecondArray;
 use arrow_array::new_null_array;
 use arrow_schema::DataType;
 use arrow_schema::Field as ArrowField;
@@ -96,6 +97,8 @@ fn data_type(ty: &IcebergType) -> Result<DataType> {
         "time" => Time64(TimeUnit::Microsecond),
         "timestamp" => Timestamp(TimeUnit::Microsecond, None),
         "timestamptz" => Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        "timestamp_ns" => Timestamp(TimeUnit::Nanosecond, None),
+        "timestamptz_ns" => Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
         _ => {
             if let Some(n) = fixed_width(ty) {
                 FixedSizeBinary(n.try_into()?)
@@ -176,6 +179,10 @@ fn fill(field: &Field, value: &Literal, n: usize) -> Result<ArrayRef> {
         Literal::Timestamp(v) => Arc::new(
             TimestampMicrosecondArray::from(vec![*v; n])
                 .with_timezone_opt((field.ty == "timestamptz").then_some("UTC")),
+        ),
+        Literal::TimestampNanos(v) => Arc::new(
+            TimestampNanosecondArray::from(vec![*v; n])
+                .with_timezone_opt((field.ty == "timestamptz_ns").then_some("UTC")),
         ),
         Literal::Decimal(v) => {
             let (p, s) = decimal_type(field.ty.as_str()).context("invalid decimal")?;

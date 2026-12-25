@@ -279,6 +279,7 @@ pub enum Literal {
     Date(i32),
     Time(i64),
     Timestamp(i64),
+    TimestampNanos(i64),
     Decimal(i128),
 }
 
@@ -291,7 +292,10 @@ impl PartialEq for Literal {
             (Null, Null) => true,
             (Boolean(a), Boolean(b)) => a == b,
             (Int(a), Int(b)) | (Date(a), Date(b)) => a == b,
-            (Long(a), Long(b)) | (Time(a), Time(b)) | (Timestamp(a), Timestamp(b)) => a == b,
+            (Long(a), Long(b))
+            | (Time(a), Time(b))
+            | (Timestamp(a), Timestamp(b))
+            | (TimestampNanos(a), TimestampNanos(b)) => a == b,
             (Float(a), Float(b)) => a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
             (Double(a), Double(b)) => a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
             (String(a), String(b)) => a == b,
@@ -475,14 +479,21 @@ impl Field {
                 let t = time::Time::parse(text()?, &Iso8601::DEFAULT)?;
                 Literal::Time((t - time::Time::MIDNIGHT).whole_microseconds().try_into()?)
             }
-            "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns" => {
-                let t = if matches!(ty, "timestamp" | "timestamp_ns") {
+            "timestamp" | "timestamptz" => {
+                let t = if ty == "timestamp" {
                     time::PrimitiveDateTime::parse(text()?, &Iso8601::DEFAULT)?.assume_utc()
                 } else {
                     OffsetDateTime::parse(text()?, &Rfc3339)?
                 };
-                let divisor = if ty.ends_with("_ns") { 1 } else { 1000 };
-                Literal::Timestamp(t.unix_timestamp_nanos().div_euclid(divisor).try_into()?)
+                Literal::Timestamp(t.unix_timestamp_nanos().div_euclid(1_000).try_into()?)
+            }
+            "timestamp_ns" | "timestamptz_ns" => {
+                let t = if ty == "timestamp_ns" {
+                    time::PrimitiveDateTime::parse(text()?, &Iso8601::DEFAULT)?.assume_utc()
+                } else {
+                    OffsetDateTime::parse(text()?, &Rfc3339)?
+                };
+                Literal::TimestampNanos(t.unix_timestamp_nanos().try_into()?)
             }
             _ if ty == "binary" || fixed_width(ty).is_some() => {
                 let hex = text()?;
@@ -553,7 +564,10 @@ pub fn encode_bound(value: &Literal) -> Option<Vec<u8>> {
         Literal::Null => return None,
         Literal::Boolean(b) => vec![u8::from(*b)],
         Literal::Int(v) | Literal::Date(v) => v.to_le_bytes().to_vec(),
-        Literal::Long(v) | Literal::Time(v) | Literal::Timestamp(v) => v.to_le_bytes().to_vec(),
+        Literal::Long(v)
+        | Literal::Time(v)
+        | Literal::Timestamp(v)
+        | Literal::TimestampNanos(v) => v.to_le_bytes().to_vec(),
         Literal::Float(v) => v.to_le_bytes().to_vec(),
         Literal::Double(v) => v.to_le_bytes().to_vec(),
         Literal::String(s) => s.as_bytes().to_vec(),
@@ -578,11 +592,12 @@ pub fn decode_bound(bytes: &[u8], ty: &str) -> Option<Literal> {
         "time" if bytes.len() == 8 => {
             Some(Literal::Time(i64::from_le_bytes(bytes.try_into().ok()?)))
         }
-        "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns" if bytes.len() == 8 => {
-            Some(Literal::Timestamp(i64::from_le_bytes(
-                bytes.try_into().ok()?,
-            )))
-        }
+        "timestamp" | "timestamptz" if bytes.len() == 8 => Some(Literal::Timestamp(
+            i64::from_le_bytes(bytes.try_into().ok()?),
+        )),
+        "timestamp_ns" | "timestamptz_ns" if bytes.len() == 8 => Some(Literal::TimestampNanos(
+            i64::from_le_bytes(bytes.try_into().ok()?),
+        )),
         "float" if bytes.len() == 4 => {
             Some(Literal::Float(f32::from_le_bytes(bytes.try_into().ok()?)))
         }

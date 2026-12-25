@@ -116,6 +116,9 @@ impl Metrics {
             DataType::Time64(_) => {
                 extrema(values!(Time64MicrosecondArray), Ord::cmp, Literal::Long)
             }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                extrema(values!(TimestampNanosecondArray), Ord::cmp, Literal::Long)
+            }
             DataType::Timestamp(..) => {
                 extrema(values!(TimestampMicrosecondArray), Ord::cmp, Literal::Long)
             }

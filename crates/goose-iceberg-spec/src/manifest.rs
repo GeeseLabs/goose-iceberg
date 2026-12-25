@@ -313,19 +313,36 @@ impl<'a> Container<'a> {
     }
 
     fn records(&self, expected: Value) -> Result<Vec<Datum>> {
-        Ok(self.records_with_r102(expected)?.0)
+        let empty = BTreeSet::new();
+        Ok(self.records_with_r102(expected, &empty)?.0)
     }
 
-    fn records_with_r102(&self, expected: Value) -> Result<(Vec<Datum>, BTreeMap<u64, String>)> {
+    fn records_with_r102(
+        &self,
+        expected: Value,
+        dropped_partition_ids: &BTreeSet<u64>,
+    ) -> Result<(Vec<Datum>, R102Info)> {
         let raw = self.header("avro.schema")?;
         let schema = Schema::parse_str(raw)?;
         let mut actual: Value = serde_json::from_str(raw)?;
         let resolved = ResolvedSchema::new(&schema)?;
         resolve_fixed_refs(&schema, &mut actual, resolved.get_names())?;
-        let mut r102_names = BTreeMap::new();
-        validate_record(&actual, &expected, &mut BTreeSet::new(), &mut r102_names)?;
-        Ok((self.decode_blocks(&schema)?, r102_names))
+        let mut r102 = R102Info::default();
+        validate_record(
+            &actual,
+            &expected,
+            dropped_partition_ids,
+            &mut BTreeSet::new(),
+            &mut r102,
+        )?;
+        Ok((self.decode_blocks(&schema)?, r102))
     }
+}
+
+#[derive(Default)]
+pub(super) struct R102Info {
+    pub(super) names: BTreeMap<u64, String>,
+    pub(super) decimal_precisions: BTreeMap<u64, u8>,
 }
 
 // Keep raw attributes for strict Iceberg validation. Avro resolves names in
@@ -439,14 +456,22 @@ fn validate_logical_primitive(ty: &Value, target: &Value) -> bool {
     true
 }
 
+fn matches_plain_primitive(ty: &Value, expected: &str) -> bool {
+    ty.as_str() == Some(expected)
+        || (ty["type"].as_str() == Some(expected)
+            && ty.get("logicalType").is_none_or(Value::is_null))
+}
+
 fn validate_type(
     ty: &Value,
     target: &Value,
+    allow_widening: bool,
+    dropped_partition_ids: &BTreeSet<u64>,
     ids: &mut BTreeSet<u64>,
-    r102_names: &mut BTreeMap<u64, String>,
+    r102: &mut R102Info,
 ) -> Result<()> {
     if target["type"] == "record" {
-        validate_record(ty, target, ids, r102_names)?;
+        validate_record(ty, target, dropped_partition_ids, ids, r102)?;
     } else if target["type"] == "array" {
         ensure!(
             ty["type"] == "array"
@@ -457,8 +482,33 @@ fn validate_type(
         if let Some(id) = target["element-id"].as_u64() {
             ensure!(ids.insert(id), "duplicate element ID");
         }
-        validate_type(&ty["items"], &target["items"], ids, r102_names)?;
+        validate_type(
+            &ty["items"],
+            &target["items"],
+            false,
+            dropped_partition_ids,
+            ids,
+            r102,
+        )?;
     } else if target["type"] == "fixed" {
+        if allow_widening
+            && target["logicalType"].as_str() == Some("decimal")
+            && ty["type"] == "fixed"
+            && ty["logicalType"] == target["logicalType"]
+            && ty["scale"] == target["scale"]
+            && let (Some(actual_p), Some(target_p), Some(scale), Some(actual_size)) = (
+                ty["precision"].as_u64().and_then(|v| u8::try_from(v).ok()),
+                target["precision"]
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok()),
+                target["scale"].as_u64().and_then(|v| u8::try_from(v).ok()),
+                ty["size"].as_u64().and_then(|v| usize::try_from(v).ok()),
+            )
+            && (scale.max(1)..=target_p).contains(&actual_p)
+            && actual_size == partition::decimal_width(actual_p)
+        {
+            return Ok(());
+        }
         for key in ["type", "logicalType", "size", "precision", "scale"] {
             ensure!(ty[key] == target[key], "incorrect Avro fixed {key}");
         }
@@ -468,8 +518,12 @@ fn validate_type(
             "incorrect Avro logical type"
         );
     } else {
+        let widened_ok = allow_widening
+            && ((target.as_str() == Some("long") && matches_plain_primitive(ty, "int"))
+                || (target.as_str() == Some("double") && matches_plain_primitive(ty, "float")));
         ensure!(
-            ty == target
+            widened_ok
+                || ty == target
                 || (ty["type"] == *target && ty.get("logicalType").is_none_or(Value::is_null)),
             "incorrect Avro type"
         );
@@ -484,8 +538,9 @@ fn validate_type(
 fn validate_record(
     actual: &Value,
     expected: &Value,
+    dropped_partition_ids: &BTreeSet<u64>,
     ids: &mut BTreeSet<u64>,
-    r102_names: &mut BTreeMap<u64, String>,
+    r102: &mut R102Info,
 ) -> Result<()> {
     ensure!(actual["type"] == "record", "expected Avro record");
     let fields = actual["fields"].as_array().context("missing Avro fields")?;
@@ -516,7 +571,7 @@ fn validate_record(
             &extra
         };
         if is_partition_record {
-            r102_names.insert(id, name.to_owned());
+            r102.names.insert(id, name.to_owned());
         } else {
             ensure!(
                 want["name"] == name && want["field-id"] == id,
@@ -533,14 +588,21 @@ fn validate_record(
             ty = &union[1];
             target = &target[1];
         }
-        validate_type(ty, target, ids, r102_names)
+        let allow_widening = is_partition_record && dropped_partition_ids.contains(&id);
+        validate_type(ty, target, allow_widening, dropped_partition_ids, ids, r102)
             .with_context(|| format!("invalid Avro field {name}"))?;
+        if is_partition_record
+            && ty["logicalType"].as_str() == Some("decimal")
+            && let Some(actual_p) = ty["precision"].as_u64().and_then(|v| u8::try_from(v).ok())
+        {
+            r102.decimal_precisions.insert(id, actual_p);
+        }
     }
     for want in required {
         if is_partition_record {
             let id = number(want, "field-id")?;
             ensure!(
-                r102_names.contains_key(&id),
+                r102.names.contains_key(&id),
                 "missing partition Avro field {} ({id})",
                 want["name"]
             );
@@ -1180,10 +1242,15 @@ impl ManifestBody {
             partition.iter().map(|f| f.schema.clone()).collect(),
             false,
         );
+        let dropped_partition_ids: BTreeSet<u64> = partition
+            .iter()
+            .filter(|f| f.dropped_source)
+            .map(|f| f.id)
+            .collect();
         let mut records = Vec::new();
-        let (raw_records, r102_names) = manifest.records_with_r102(schema)?;
+        let (raw_records, r102) = manifest.records_with_r102(schema, &dropped_partition_ids)?;
         for mut datum in raw_records {
-            let values = partition::read(&mut datum, &partition, &r102_names)?;
+            let values = partition::read(&mut datum, &partition, &r102)?;
             let entry_stats = stats::read_entry_stats(&mut datum)?;
             let mut e = Record::new(datum)?;
             let status: usize = e.number("status")?;
