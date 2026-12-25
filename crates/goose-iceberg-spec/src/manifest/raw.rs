@@ -720,8 +720,12 @@ fn decode_partition_datum(
         Datum::Boolean(b) => RawPartitionValue::Boolean(*b),
         Datum::Int(v) => RawPartitionValue::Int(*v),
         Datum::Date(v) => RawPartitionValue::Date(*v),
-        Datum::Long(v) => RawPartitionValue::Long(*v),
-        Datum::TimestampMicros(v) => RawPartitionValue::TimestampMicros(*v),
+        Datum::Long(v) | Datum::TimestampNanos(v) | Datum::LocalTimestampNanos(v) => {
+            RawPartitionValue::Long(*v)
+        }
+        Datum::TimestampMicros(v) | Datum::LocalTimestampMicros(v) => {
+            RawPartitionValue::TimestampMicros(*v)
+        }
         Datum::TimeMicros(v) => RawPartitionValue::TimeMicros(*v),
         Datum::Float(v) => RawPartitionValue::Float(*v),
         Datum::Double(v) => RawPartitionValue::Double(*v),

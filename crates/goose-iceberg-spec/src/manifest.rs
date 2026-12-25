@@ -32,6 +32,7 @@ use apache_avro::schema::NamesRef;
 use apache_avro::schema::ResolvedSchema;
 use apache_avro::types::Value as Datum;
 use partition::PartitionField;
+pub use partition::avro_partition_names;
 pub use stats::ColumnStats;
 pub use stats::PartitionFieldSummary;
 
@@ -312,13 +313,18 @@ impl<'a> Container<'a> {
     }
 
     fn records(&self, expected: Value) -> Result<Vec<Datum>> {
+        Ok(self.records_with_r102(expected)?.0)
+    }
+
+    fn records_with_r102(&self, expected: Value) -> Result<(Vec<Datum>, BTreeMap<u64, String>)> {
         let raw = self.header("avro.schema")?;
         let schema = Schema::parse_str(raw)?;
         let mut actual: Value = serde_json::from_str(raw)?;
         let resolved = ResolvedSchema::new(&schema)?;
         resolve_fixed_refs(&schema, &mut actual, resolved.get_names())?;
-        validate_record(&actual, &expected, &mut BTreeSet::new())?;
-        self.decode_blocks(&schema)
+        let mut r102_names = BTreeMap::new();
+        validate_record(&actual, &expected, &mut BTreeSet::new(), &mut r102_names)?;
+        Ok((self.decode_blocks(&schema)?, r102_names))
     }
 }
 
@@ -392,9 +398,55 @@ fn statistic(parent: &str, name: &str) -> Option<Value> {
     Some(json!({"name":name,"field-id":id,"type":["null",ty]}))
 }
 
-fn validate_type(ty: &Value, target: &Value, ids: &mut BTreeSet<u64>) -> Result<()> {
+fn validate_logical_primitive(ty: &Value, target: &Value) -> bool {
+    let Some(base) = target["type"].as_str() else {
+        return false;
+    };
+    let Some(target_logical) = target["logicalType"].as_str() else {
+        return false;
+    };
+    // Accept legacy bare physical primitive (`"int"` / `{"type":"int"}` for date, `"long"` /
+    // `{"type":"long"}` for time/timestamps).
+    if ty.as_str() == Some(base)
+        || (ty["type"].as_str() == Some(base)
+            && ty.get("logicalType").is_none_or(Value::is_null)
+            && ty.get("adjust-to-utc").is_none_or(Value::is_null))
+    {
+        return true;
+    }
+    if ty["type"].as_str() != Some(base) {
+        return false;
+    }
+    let Some(actual_logical) = ty["logicalType"].as_str() else {
+        return false;
+    };
+    let adjust_false = target.get("adjust-to-utc") == Some(&Value::Bool(false));
+    let logical_ok = actual_logical == target_logical
+        || (adjust_false
+            && ((target_logical == "timestamp-micros"
+                && actual_logical == "local-timestamp-micros")
+                || (target_logical == "timestamp-nanos"
+                    && actual_logical == "local-timestamp-nanos")));
+    if !logical_ok {
+        return false;
+    }
+    if let Some(expected_utc) = target.get("adjust-to-utc")
+        && let Some(actual_utc) = ty.get("adjust-to-utc")
+        && !actual_utc.is_null()
+    {
+        return actual_utc == expected_utc;
+    }
+    true
+}
+
+fn validate_type(
+    ty: &Value,
+    target: &Value,
+    ids: &mut BTreeSet<u64>,
+    r102_names: &mut BTreeMap<u64, String>,
+) -> Result<()> {
     if target["type"] == "record" {
-        validate_record(ty, target, ids)?;
+        validate_record(ty, target, ids, r102_names)?;
     } else if target["type"] == "array" {
         ensure!(
             ty["type"] == "array"
@@ -405,23 +457,40 @@ fn validate_type(ty: &Value, target: &Value, ids: &mut BTreeSet<u64>) -> Result<
         if let Some(id) = target["element-id"].as_u64() {
             ensure!(ids.insert(id), "duplicate element ID");
         }
-        validate_type(&ty["items"], &target["items"], ids)?;
+        validate_type(&ty["items"], &target["items"], ids, r102_names)?;
     } else if target["type"] == "fixed" {
         for key in ["type", "logicalType", "size", "precision", "scale"] {
             ensure!(ty[key] == target[key], "incorrect Avro fixed {key}");
         }
+    } else if target.is_object() && target.get("logicalType").is_some() {
+        ensure!(
+            validate_logical_primitive(ty, target),
+            "incorrect Avro logical type"
+        );
     } else {
-        ensure!(ty == target || ty["type"] == *target, "incorrect Avro type");
+        ensure!(
+            ty == target
+                || (ty["type"] == *target && ty.get("logicalType").is_none_or(Value::is_null)),
+            "incorrect Avro type"
+        );
     }
     Ok(())
 }
 
-// Match by name AND Iceberg ID. Extra statistics fields are allowed, and
-// optional fields may be omitted. Record names and field order may vary.
-fn validate_record(actual: &Value, expected: &Value, ids: &mut BTreeSet<u64>) -> Result<()> {
+// Match by name AND Iceberg ID (and strictly by Iceberg field-id inside `r102`
+// partition structs where external engines may use different valid Avro escapes).
+// Extra statistics fields are allowed, and optional fields may be omitted.
+// Record names and field order may vary.
+fn validate_record(
+    actual: &Value,
+    expected: &Value,
+    ids: &mut BTreeSet<u64>,
+    r102_names: &mut BTreeMap<u64, String>,
+) -> Result<()> {
     ensure!(actual["type"] == "record", "expected Avro record");
     let fields = actual["fields"].as_array().context("missing Avro fields")?;
     let required = expected["fields"].as_array().unwrap();
+    let is_partition_record = string(expected, "name")? == "r102";
     let mut names = BTreeSet::new();
     for f in fields {
         let name = string(f, "name")?;
@@ -431,7 +500,12 @@ fn validate_record(actual: &Value, expected: &Value, ids: &mut BTreeSet<u64>) ->
             "duplicate Avro field or ID"
         );
         let extra;
-        let want = if let Some(want) = required
+        let want = if is_partition_record {
+            required
+                .iter()
+                .find(|w| w["field-id"] == id)
+                .with_context(|| format!("unknown partition field {name} ({id})"))?
+        } else if let Some(want) = required
             .iter()
             .find(|w| w["name"] == name || w["field-id"] == id)
         {
@@ -441,10 +515,14 @@ fn validate_record(actual: &Value, expected: &Value, ids: &mut BTreeSet<u64>) ->
                 .with_context(|| format!("unknown or misplaced Iceberg field {name} ({id})"))?;
             &extra
         };
-        ensure!(
-            want["name"] == name && want["field-id"] == id,
-            "incorrect Iceberg field ID for {name}"
-        );
+        if is_partition_record {
+            r102_names.insert(id, name.to_owned());
+        } else {
+            ensure!(
+                want["name"] == name && want["field-id"] == id,
+                "incorrect Iceberg field ID for {name}"
+            );
+        }
         let (mut ty, mut target) = (&f["type"], &want["type"]);
         if target.is_array() {
             let union = ty.as_array().context("expected optional Avro field")?;
@@ -455,14 +533,24 @@ fn validate_record(actual: &Value, expected: &Value, ids: &mut BTreeSet<u64>) ->
             ty = &union[1];
             target = &target[1];
         }
-        validate_type(ty, target, ids).with_context(|| format!("invalid Avro field {name}"))?;
+        validate_type(ty, target, ids, r102_names)
+            .with_context(|| format!("invalid Avro field {name}"))?;
     }
     for want in required {
-        ensure!(
-            want["type"].is_array() || names.contains(string(want, "name")?),
-            "missing required Avro field {}",
-            want["name"]
-        );
+        if is_partition_record {
+            let id = number(want, "field-id")?;
+            ensure!(
+                r102_names.contains_key(&id),
+                "missing partition Avro field {} ({id})",
+                want["name"]
+            );
+        } else {
+            ensure!(
+                want["type"].is_array() || names.contains(string(want, "name")?),
+                "missing required Avro field {}",
+                want["name"]
+            );
+        }
     }
     Ok(())
 }
@@ -1093,8 +1181,9 @@ impl ManifestBody {
             false,
         );
         let mut records = Vec::new();
-        for mut datum in manifest.records(schema)? {
-            let values = partition::read(&mut datum, &partition)?;
+        let (raw_records, r102_names) = manifest.records_with_r102(schema)?;
+        for mut datum in raw_records {
+            let values = partition::read(&mut datum, &partition, &r102_names)?;
             let entry_stats = stats::read_entry_stats(&mut datum)?;
             let mut e = Record::new(datum)?;
             let status: usize = e.number("status")?;

@@ -14,12 +14,57 @@
 
 //! Keep partition datums out of JSON so non-finite values and signed zero
 //! survive decoding. The manifest writer determines the physical Avro type.
+use std::fmt::Write as _;
+
 use super::*;
 use crate::decimal_type;
 use crate::fixed_width;
 use crate::transform::Transform;
 
+/// Maps Iceberg partition field `(field_id, logical_name)` pairs to collision-free valid Avro
+/// field identifiers using Apache Iceberg `_xHH` hex escaping.
+///
+/// Reserves all logical names up front so an escaped name can never shadow an existing legal
+/// field name in the same `r102` partition record.
+pub fn avro_partition_names<'a>(fields: impl IntoIterator<Item = (i32, &'a str)>) -> Vec<String> {
+    let entries: Vec<(i32, &'a str)> = fields.into_iter().collect();
+    let reserved: BTreeSet<String> = entries.iter().map(|(_, n)| (*n).to_owned()).collect();
+    let mut emitted = BTreeSet::new();
+    entries
+        .into_iter()
+        .map(|(field_id, raw)| {
+            let mut name = String::new();
+            for ch in raw.chars() {
+                if name.is_empty() && ch.is_ascii_digit() {
+                    name.push('_');
+                }
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    name.push(ch);
+                } else {
+                    let _ = write!(name, "_x{:02X}", u32::from(ch));
+                }
+            }
+            if name.is_empty() {
+                name.push('_');
+            }
+            let needs_suffix = if name == raw {
+                !emitted.insert(name.clone())
+            } else {
+                reserved.contains(&name) || !emitted.insert(name.clone())
+            };
+            if needs_suffix {
+                let _ = write!(name, "_{}", field_id.unsigned_abs());
+                while reserved.contains(&name) || !emitted.insert(name.clone()) {
+                    name.push('_');
+                }
+            }
+            name
+        })
+        .collect()
+}
+
 pub(super) struct PartitionField<'a> {
+    pub id: u64,
     pub schema: Value,
     name: &'a str,
     writer: &'a str,
@@ -46,22 +91,46 @@ impl<'a> PartitionField<'a> {
         }
         let schema_id = i32::try_from(number(writer_schema, "schema-id")?)?;
         let sources = crate::schema::columns(table.schema_fields(schema_id)?);
-        let mut fields = Vec::new();
+        let mut raw_pairs = Vec::with_capacity(specs.len());
         for f in specs {
-            let source_id = f["source-id"].as_i64().unwrap() as i32;
+            let id = i32::try_from(number(f, "field-id")?)?;
+            let name = string(f, "name")?;
+            raw_pairs.push((id, name));
+        }
+        let avro_names = avro_partition_names(raw_pairs);
+        let mut fields = Vec::with_capacity(specs.len());
+        for (f, avro_name) in specs.iter().zip(avro_names) {
+            let source_id = i32::try_from(
+                f["source-id"]
+                    .as_i64()
+                    .context("missing partition source-id")?,
+            )?;
+            let historical = table.historical_field(source_id)?;
             let source = sources
                 .iter()
                 .find(|s| s.id == source_id)
                 .and_then(|s| s.field)
-                .context("partition source missing from writer schema")?;
+                .unwrap_or(historical);
             let name = string(f, "name")?;
             let id = number(f, "field-id")?;
             let transform = string(f, "transform")?.parse::<Transform>()?;
             let writer = transform.result_type(&source.ty)?;
-            let promoted = transform.result_type(&table.historical_field(source_id)?.ty)?;
+            let promoted = transform.result_type(&historical.ty)?;
             let avro = match writer {
-                "date" => json!("int"),
-                "time" | "timestamp" | "timestamptz" => json!("long"),
+                "date" => json!({"type": "int", "logicalType": "date"}),
+                "time" => json!({"type": "long", "logicalType": "time-micros"}),
+                "timestamp" => {
+                    json!({"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": false})
+                }
+                "timestamptz" => {
+                    json!({"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": true})
+                }
+                "timestamp_ns" => {
+                    json!({"type": "long", "logicalType": "timestamp-nanos", "adjust-to-utc": false})
+                }
+                "timestamptz_ns" => {
+                    json!({"type": "long", "logicalType": "timestamp-nanos", "adjust-to-utc": true})
+                }
                 "binary" => json!("bytes"),
                 "uuid" => {
                     json!({"type":"fixed","name":format!("uuid_{id}"),"size":16,"logicalType":"uuid"})
@@ -78,8 +147,10 @@ impl<'a> PartitionField<'a> {
                     }
                 }
             };
-            let schema = json!({"name":name,"field-id":id,"type":["null",avro],"default":null});
+            let schema =
+                json!({"name":avro_name,"field-id":id,"type":["null",avro],"default":null});
             fields.push(Self {
+                id,
                 schema,
                 name,
                 writer,
@@ -105,9 +176,15 @@ impl<'a> PartitionField<'a> {
             ("date", Datum::Int(n) | Datum::Date(n)) => Date(*n),
             ("time", Datum::Long(n) | Datum::TimeMicros(n)) => Time(*n),
             (
-                "timestamp" | "timestamptz",
+                "timestamp",
                 Datum::Long(n) | Datum::TimestampMicros(n) | Datum::LocalTimestampMicros(n),
             ) => Timestamp(*n),
+            ("timestamptz", Datum::Long(n) | Datum::TimestampMicros(n)) => Timestamp(*n),
+            (
+                "timestamp_ns",
+                Datum::Long(n) | Datum::TimestampNanos(n) | Datum::LocalTimestampNanos(n),
+            ) => Timestamp(*n),
+            ("timestamptz_ns", Datum::Long(n) | Datum::TimestampNanos(n)) => Timestamp(*n),
             ("boolean", Datum::Boolean(v)) => Boolean(*v),
             ("string", Datum::String(s)) => String(s.clone()),
             ("binary", Datum::Bytes(b)) => Binary(b.clone()),
@@ -158,6 +235,7 @@ pub(super) fn writer_schema(fields: Vec<PartitionField<'_>>) -> Vec<Value> {
 pub(super) fn read(
     datum: &mut Datum,
     fields: &[PartitionField<'_>],
+    r102_names: &BTreeMap<u64, String>,
 ) -> Result<BTreeMap<String, Literal>> {
     fn member<'a>(record: &'a mut Datum, key: &str) -> Result<&'a mut Datum> {
         let Datum::Record(items) = record else {
@@ -178,7 +256,11 @@ pub(super) fn read(
     fields
         .iter()
         .map(|f| {
-            let value = items.get(f.name).context("missing partition value")?;
+            let key = r102_names
+                .get(&f.id)
+                .map(String::as_str)
+                .context("missing partition field in Avro schema")?;
+            let value = items.get(key).context("missing partition value")?;
             Ok((f.name.to_owned(), f.literal(value)?))
         })
         .collect()
@@ -197,7 +279,9 @@ pub(super) fn write(
         match (f.writer, v) {
             (_, Null) => (),
             ("int", Int(n)) | ("date", Date(n)) => body.long(i64::from(*n) as u64),
-            ("long", Long(n)) | ("time", Time(n)) | ("timestamp" | "timestamptz", Timestamp(n)) => {
+            ("long", Long(n))
+            | ("time", Time(n))
+            | ("timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns", Timestamp(n)) => {
                 body.long(*n as u64)
             }
             ("string", String(s)) => body.string(s),

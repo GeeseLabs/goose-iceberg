@@ -124,13 +124,16 @@ impl Transform {
     }
 
     /// Identity, truncate and void preserve the source type, including fixed widths.
+    /// Per Apache Iceberg spec, `day` produces `"date"` while `year`/`month`/`hour`/`bucket`
+    /// produce `"int"`.
     pub fn result_type(self, source: &IcebergType) -> Result<&str> {
         ensure!(self.supports(source), "invalid partition transform source");
         Ok(match self {
             Self::Identity | Self::Void | Self::Truncate(_) => {
                 source.as_primitive().context("expected primitive source")?
             }
-            Self::Bucket(_) | Self::Year | Self::Month | Self::Day | Self::Hour => "int",
+            Self::Day => "date",
+            Self::Bucket(_) | Self::Year | Self::Month | Self::Hour => "int",
         })
     }
 
@@ -175,7 +178,7 @@ impl Transform {
                     _ => bail!("expected date or timestamp"),
                 };
                 if self == Self::Day {
-                    return Ok(Int(days));
+                    return Ok(Date(days));
                 }
                 let date = time::Date::from_julian_day(
                     days.checked_add(2440588).context("date overflow")?,

@@ -191,15 +191,12 @@ fn hash_and_transforms() -> Result<()> {
     assert_eq!(hash(&Date(17486))? as i32, -653330422);
     assert_eq!(Transform::Bucket(100).apply(&Int(34))?, Int(79));
     assert_eq!(Transform::Identity.apply(&Long(40))?, Long(40));
-    for transform in [
-        Transform::Year,
-        Transform::Month,
-        Transform::Day,
-        Transform::Hour,
-    ] {
+    for transform in [Transform::Year, Transform::Month, Transform::Hour] {
         assert_eq!(transform.apply(&Timestamp(-1))?, Int(-1));
         assert_eq!(transform.apply(&Null)?, Null);
     }
+    assert_eq!(Transform::Day.apply(&Timestamp(-1))?, Date(-1));
+    assert_eq!(Transform::Day.apply(&Null)?, Null);
     assert_eq!(Transform::Truncate(10).apply(&Long(-1))?, Long(-10));
     assert_eq!(
         Transform::Truncate(2).apply(&String("a鹅b".into()))?,
