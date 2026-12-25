@@ -1333,7 +1333,205 @@ fn multibranch_v2_to_v3_revert_and_seeded_fast_slow_differential_parity() -> Res
     allocate_list(&head.metadata, &mut s5, &mut list_s5)?;
     put_both(&s5.manifest_list, &encode_list(&s5, &list_s5, [10; 16])?)?;
     let next_s5 = head.metadata.with_snapshot(&s5)?;
-    commit_and_assert_parity(&mut head, &next_s5, Some(true))?;
+    assert!(commit_and_assert_parity(&mut head, &next_s5, Some(true))?);
+
+    // Backfilled smaller `schema-id` regression (`prior.schemas != next.schemas`):
+    // `prior` has schemas `[1: {id}, 3: {id, score(required, default=42)}]` with `s1(schema=1)`
+    // writing F1 and `s2(schema=3, replace)` retaining F1 as `EXISTING` (skipping `s1` in heads).
+    // Backfilling smaller `schema-id: 0: {id, score}` in `next` while keeping `current-schema-id:
+    // 3` makes `introduced[2]=0, dropped={2: 1}` -> BOTH Fast and Slow MUST reject `s1`'s
+    // writer 1!
+    {
+        let bf_io = Arc::new(Store::default());
+        let bf_cat = S3CasCatalog::new("s3://lake", bf_io.clone())?;
+        let bf_id = TableIdent::new(Namespace::single("db")?, "backfill_schema")?;
+        bf_cat.create_namespace(&bf_id.namespace, BTreeMap::new())?;
+        let mut init_j = TableMetadata::new(
+            3,
+            "33333333-4444-4555-8666-777777777777",
+            ROOT,
+            1,
+            &[Field::new(1, "id", "long", true)],
+        )?
+        .json()
+        .clone();
+        init_j["schemas"] = json!([
+            {
+                "type": "struct",
+                "schema-id": 1,
+                "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]
+            },
+            {
+                "type": "struct",
+                "schema-id": 3,
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"},
+                    {"id": 2, "name": "score", "required": true, "type": "int", "initial-default": 42, "write-default": 42}
+                ]
+            }
+        ]);
+        init_j["current-schema-id"] = json!(1);
+        init_j["last-column-id"] = json!(2);
+        bf_cat.create_table(&bf_id, &TableMetadata::validate(init_j)?)?;
+        let mut bf_head = bf_cat.load_table(&bf_id)?;
+
+        // s1 (schema 1) adds F1.
+        let bf_f1 = Entry {
+            path: format!("{ROOT}/data/bf-f1.parquet"),
+            size: 64,
+            count: 1,
+            snapshot: 1,
+            sequence: 1,
+            file_sequence: 1,
+            ..Entry::default()
+        };
+        let mut bf_s1 = Snapshot {
+            snapshot_id: 1,
+            sequence_number: 1,
+            timestamp_ms: 1,
+            parent_snapshot_id: None,
+            summary: [("operation".into(), "append".into())].into(),
+            schema_id: Some(1),
+            manifest_list: format!("{ROOT}/bf-list-1"),
+            first_row_id: None,
+            added_rows: None,
+        };
+        let (bf_m1, bf_b1) = encode_manifest(
+            &bf_head.metadata,
+            &bf_s1,
+            format!("{ROOT}/bf-m-1"),
+            std::slice::from_ref(&bf_f1),
+            &[],
+            [0xB1; 16],
+        )?;
+        bf_io.put(&bf_m1.manifest_path, &bf_b1)?;
+        let mut bf_l1 = vec![bf_m1];
+        allocate_list(&bf_head.metadata, &mut bf_s1, &mut bf_l1)?;
+        bf_io.put(
+            &bf_s1.manifest_list,
+            &encode_list(&bf_s1, &bf_l1, [0xB2; 16])?,
+        )?;
+        let bf_n1 = bf_head.metadata.with_snapshot(&bf_s1)?;
+        bf_head =
+            bf_cat.commit_table_from_loaded(&bf_id, &bf_head, &bf_n1, &CommitOptions::default())?;
+
+        // Advance current-schema-id -> 3, then s2 (schema 3, replace) retains F1 as EXISTING.
+        let mut s3_j = bf_head.metadata.json().clone();
+        s3_j["current-schema-id"] = json!(3);
+        bf_head = bf_cat.commit_table_from_loaded(
+            &bf_id,
+            &bf_head,
+            &TableMetadata::validate(s3_j)?,
+            &CommitOptions::default(),
+        )?;
+        let mut bf_f1_ex = bf_f1;
+        bf_f1_ex.first_row = Some(0);
+        let mut bf_s2 = Snapshot {
+            snapshot_id: 2,
+            sequence_number: 2,
+            timestamp_ms: 2,
+            parent_snapshot_id: Some(1),
+            summary: [("operation".into(), "replace".into())].into(),
+            schema_id: Some(3),
+            manifest_list: format!("{ROOT}/bf-list-2"),
+            first_row_id: Some(bf_head.metadata.next_row_id().unwrap()),
+            added_rows: Some(0),
+        };
+        let (bf_m2, bf_b2) = encode_manifest(
+            &bf_head.metadata,
+            &bf_s2,
+            format!("{ROOT}/bf-m-2"),
+            std::slice::from_ref(&bf_f1_ex),
+            &[],
+            [0xB3; 16],
+        )?;
+        bf_io.put(&bf_m2.manifest_path, &bf_b2)?;
+        let mut bf_l2 = vec![bf_m2];
+        allocate_list(&bf_head.metadata, &mut bf_s2, &mut bf_l2)?;
+        bf_io.put(
+            &bf_s2.manifest_list,
+            &encode_list(&bf_s2, &bf_l2, [0xB4; 16])?,
+        )?;
+        let bf_n2 = bf_head.metadata.with_snapshot(&bf_s2)?;
+        bf_head =
+            bf_cat.commit_table_from_loaded(&bf_id, &bf_head, &bf_n2, &CommitOptions::default())?;
+
+        // Attack: keep `current-schema-id: 3`, backfill smaller `schema-id: 0` containing field 2,
+        // and append s3 (schema 3). BOTH Fast and Slow MUST reject with `"lacks required deleted
+        // field 2"`!
+        let mut bf_s3 = Snapshot {
+            snapshot_id: 3,
+            sequence_number: 3,
+            timestamp_ms: 3,
+            parent_snapshot_id: Some(2),
+            summary: [("operation".into(), "append".into())].into(),
+            schema_id: Some(3),
+            manifest_list: format!("{ROOT}/bf-list-3"),
+            first_row_id: None,
+            added_rows: None,
+        };
+        let bf_f3 = Entry {
+            path: format!("{ROOT}/data/bf-f3.parquet"),
+            size: 64,
+            count: 1,
+            snapshot: 3,
+            sequence: 3,
+            file_sequence: 3,
+            ..Entry::default()
+        };
+        let (bf_m3, bf_b3) = encode_manifest(
+            &bf_head.metadata,
+            &bf_s3,
+            format!("{ROOT}/bf-m-3"),
+            &[bf_f3],
+            &[],
+            [0xB5; 16],
+        )?;
+        bf_io.put(&bf_m3.manifest_path, &bf_b3)?;
+        let mut bf_l3 = bf_l2;
+        bf_l3.push(bf_m3);
+        allocate_list(&bf_head.metadata, &mut bf_s3, &mut bf_l3)?;
+        bf_io.put(
+            &bf_s3.manifest_list,
+            &encode_list(&bf_s3, &bf_l3, [0xB6; 16])?,
+        )?;
+        let mut attack_j = bf_head.metadata.with_snapshot(&bf_s3)?.json().clone();
+        attack_j["schemas"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"},
+                    {"id": 2, "name": "score", "required": true, "type": "int", "initial-default": 42, "write-default": 42}
+                ]
+            }),
+        );
+        let attack_meta = TableMetadata::validate(attack_j)?;
+        let slow_io = Arc::new(Store {
+            files: Mutex::new(bf_io.files.lock().unwrap().clone()),
+            ..Store::default()
+        });
+        let slow_cat = S3CasCatalog::new("s3://lake", slow_io)?;
+        let fast_err = bf_cat
+            .commit_table_from_loaded(&bf_id, &bf_head, &attack_meta, &CommitOptions::default())
+            .unwrap_err()
+            .to_string();
+        let slow_err = slow_cat
+            .commit_table_from_loaded(
+                &bf_id,
+                &bf_head,
+                &attack_meta,
+                &CommitOptions::new().with_strict_history_validation(true),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fast_err.contains("lacks required deleted field 2")
+                && slow_err.contains("lacks required deleted field 2"),
+            "backfilled smaller schema-id must fail identically: fast={fast_err}, slow={slow_err}"
+        );
+    }
 
     // Evolve schema (DROP COLUMN `drop_me`) so all subsequent randomized commits also exercise
     // `schemas.len() > 1` with `seed_writers` + Tier 2a / Tier 2b!

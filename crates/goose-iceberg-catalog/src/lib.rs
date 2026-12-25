@@ -679,6 +679,7 @@ fn validate_transition_with_options(
         incremental = validate_ids(prior, next)?
             && !options.strict_history_validation
             && prior.schema_id() == next.schema_id()
+            && prior.json()["schemas"] == next.json()["schemas"]
             && prior.format() == next.format();
         let last = prior.json()["last-sequence-number"].as_u64().unwrap();
         ensure!(
