@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! Assemble per-file visibility in two passes so a DV wins in any manifest order.
+use std::collections::HashSet;
+
 use arrow_row::RowConverter;
 use arrow_row::SortField;
 use arrow_select::filter::filter_record_batch;
@@ -88,7 +90,7 @@ struct Equality<'a> {
     delete: &'a Entry,
     fields: Vec<Field>,
     converter: RowConverter,
-    keys: BTreeSet<Vec<u8>>,
+    keys: HashSet<Vec<u8>>,
 }
 impl<'a> Equality<'a> {
     fn new(table: &TableMetadata, delete: &'a Entry, bytes: Bytes) -> Result<Self> {
@@ -100,7 +102,7 @@ impl<'a> Equality<'a> {
                 .map(|f| SortField::new(f.data_type().clone()))
                 .collect(),
         )?;
-        let mut keys = BTreeSet::new();
+        let mut keys = HashSet::new();
         for batch in read_parquet(bytes, delete, &fields)? {
             for row in converter.convert_columns(batch.columns())?.iter() {
                 keys.insert(row.as_ref().to_vec());
@@ -217,8 +219,13 @@ pub fn scan(
         for equality in &equalities {
             equality.apply(file, bytes.clone(), mask)?
         }
+        let batches = read_parquet(bytes, file, fields)?;
+        if mask.is_empty() {
+            output.extend(batches);
+            continue;
+        }
         let mut pos = 0;
-        for batch in read_parquet(bytes, file, fields)? {
+        for batch in batches {
             let end = pos + batch.num_rows() as u64;
             let keep = BooleanArray::from_iter((pos..end).map(|p| Some(!mask.contains(p))));
             output.push(filter_record_batch(&batch, &keep)?);

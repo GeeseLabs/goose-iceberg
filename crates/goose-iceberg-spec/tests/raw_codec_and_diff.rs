@@ -47,7 +47,7 @@ fn field(id: i32, name: &str, ty: &str) -> Field {
         id,
         name: name.to_owned(),
         required: true,
-        ty: ty.to_owned(),
+        ty: ty.into(),
         initial_default: serde_json::Value::Null,
         write_default: serde_json::Value::Null,
     }

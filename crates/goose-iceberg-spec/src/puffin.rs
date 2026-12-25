@@ -87,20 +87,50 @@ pub fn write_puffin(vectors: &Vectors) -> Result<Vec<u8>> {
     data.extend(MAGIC);
     Ok(data)
 }
+/// Validated directory entry, with an absolute blob offset.
+pub type BlobMetadata = Blob;
+
+/// Parse the final 12 bytes. Fetch the returned range (including the footer
+/// magic) and pass it and the flags to [`parse_footer_payload`].
+pub fn parse_footer_tail(tail: &[u8], file_len: u64) -> Result<(std::ops::Range<u64>, u32)> {
+    ensure!(tail.len() == 12 && tail.ends_with(MAGIC), "bad Puffin tail");
+    let size = u32::from_le_bytes(tail[..4].try_into()?);
+    let flags = u32::from_le_bytes(tail[4..8].try_into()?);
+    ensure!(flags == 0, "unsupported Puffin flags");
+    let start = footer_start(u64::from(size) + 4, file_len)?;
+    Ok((start..file_len - 12, flags))
+}
+
+fn footer_start(len: u64, file_len: u64) -> Result<u64> {
+    file_len
+        .checked_sub(12)
+        .and_then(|end| end.checked_sub(len))
+        .filter(|start| *start >= 4)
+        .context("invalid footer length")
+}
+
 pub fn puffin_blobs(bytes: &[u8]) -> Result<Vec<Blob>> {
-    let n = bytes.len();
     ensure!(
-        n >= 20
-            && bytes.starts_with(MAGIC)
-            && bytes.ends_with(MAGIC)
-            && bytes[n - 8..n - 4] == [0; 4],
+        bytes.len() >= 20 && bytes.starts_with(MAGIC),
         "bad Puffin envelope"
     );
-    let size = u32::from_le_bytes(bytes[n - 12..n - 8].try_into()?) as usize;
-    ensure!(size <= n - 20, "invalid footer length");
-    let start = n - 12 - size;
-    ensure!(&bytes[start - 4..start] == MAGIC, "bad footer magic");
-    let footer: Footer = serde_json::from_slice(&bytes[start..n - 12])?;
+    let len = bytes.len() as u64;
+    let (range, flags) = parse_footer_tail(&bytes[bytes.len() - 12..], len)?;
+    parse_footer_payload(&bytes[range.start as usize..range.end as usize], flags, len)
+}
+
+/// Validate the uncompressed footer and directory without reading blob data.
+pub fn parse_footer_payload(
+    footer_with_head_magic: &[u8],
+    flags: u32,
+    file_len: u64,
+) -> Result<Vec<BlobMetadata>> {
+    ensure!(flags == 0, "unsupported Puffin flags");
+    let payload = footer_with_head_magic
+        .strip_prefix(MAGIC)
+        .context("bad footer magic")?;
+    let start = footer_start(u64::from(u32::try_from(payload.len())?) + 4, file_len)?;
+    let footer: Footer = serde_json::from_slice(payload)?;
     let mut targets = std::collections::BTreeSet::new();
     let mut end = 4;
     for blob in &footer.blobs {
@@ -121,8 +151,10 @@ pub fn puffin_blobs(bytes: &[u8]) -> Result<Vec<Blob>> {
                     .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n.to_string() == *v))
                 && blob.length >= 20
                 && blob.offset >= end
-                && blob.offset <= start - 4
-                && blob.length <= start - 4 - blob.offset,
+                && blob
+                    .offset
+                    .checked_add(blob.length)
+                    .is_some_and(|n| n as u64 <= start),
             "bad blob bounds or type"
         );
         end = blob.offset + blob.length;

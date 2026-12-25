@@ -385,3 +385,260 @@ fn count_only_projections_preserve_visible_rows() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn wide_projection_skips_unreadable_pages_even_with_equality_deletes() -> Result<()> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let fields: Vec<_> = (1..=64)
+        .map(|id| Field::new(id, format!("c{id}"), "long", true))
+        .collect();
+    let table = TableMetadata::new(
+        2,
+        "7c658bbd-c066-4702-aefe-6d17a435ec33",
+        "s3://lake",
+        0,
+        &fields,
+    )?;
+    let values = (1..=64).map(|i| vec![Some(i), Some(i + 1)]).collect();
+    let mut bytes = write_parquet(&batch(&fields, values)?)?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes.clone()))?;
+    let (start, len) = reader.metadata().row_group(0).column(0).byte_range();
+    bytes[start as usize..(start + len) as usize].fill(0);
+    let bytes = Bytes::from(bytes);
+    let data = file("data", &bytes, 2);
+    let projection = &fields[63..];
+    assert!(validate_readability(bytes.clone(), &data, projection).is_err());
+    let rows = scan(&table, std::slice::from_ref(&data), projection, |_| {
+        Ok(bytes.clone())
+    })?;
+    assert_eq!(column(&rows[0], 0), [64, 65]);
+    let keys = Bytes::from(write_parquet(&batch(
+        &fields[30..31],
+        vec![vec![Some(31)]],
+    )?)?);
+    let delete = Entry {
+        content: 2,
+        sequence: 8,
+        equality_ids: vec![31],
+        ..file("keys", &keys, 1)
+    };
+    let rows = scan(&table, &[data, delete], projection, |path| {
+        Ok(if path == "keys" {
+            keys.clone()
+        } else {
+            bytes.clone()
+        })
+    })?;
+    assert_eq!(column(&rows[0], 0), [65]);
+    Ok(())
+}
+
+#[test]
+fn streamed_stats_match_single_batch() -> Result<()> {
+    use arrow_array::StringArray;
+    let fields = [
+        Field::new(1, "score", "double", false),
+        Field::new(2, "label", "string", false),
+    ];
+    let all = RecordBatch::try_new(
+        arrow_schema(&fields)?,
+        vec![
+            Arc::new(Float64Array::from(vec![
+                None,
+                Some(f64::NAN),
+                Some(0.0),
+                Some(-0.0),
+                Some(f64::NAN),
+            ])),
+            Arc::new(StringArray::from(vec![
+                None,
+                Some("z"),
+                Some("c"),
+                Some("a"),
+                None,
+            ])),
+        ],
+    )?;
+    let codec = ParquetCompression::Snappy;
+    let parts = [all.slice(0, 2), all.slice(2, 1), all.slice(3, 2)];
+    let w = write_data_file(&fields, &parts, codec)?;
+    let expected = write_data_file(&fields, &[all], codec)?;
+    assert_eq!(w.record_count, 5);
+    assert_eq!(w.value_counts, [(1, 5), (2, 5)].into());
+    assert_eq!(w.null_value_counts, [(1, 1), (2, 2)].into());
+    assert_eq!(w.nan_value_counts, [(1, 2)].into());
+    assert_eq!(w.lower_bounds, expected.lower_bounds);
+    assert_eq!(w.upper_bounds, expected.upper_bounds);
+    assert_eq!(w.lower_bounds[&1], (-0.0f64).to_le_bytes());
+    assert_eq!(w.upper_bounds[&1], 0.0f64.to_le_bytes());
+    assert_eq!(w.lower_bounds[&2], b"a");
+    assert_eq!(w.upper_bounds[&2], b"z");
+    Ok(())
+}
+
+#[test]
+fn schema_evolution_projection_mask_uses_field_ids_not_positions() -> Result<()> {
+    use arrow_array::Int32Array;
+    use arrow_array::StringArray;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    // Old Parquet file: physical layout is [id=10 (dropped), id=20 (int->long), id=30 (kept)].
+    let old_fields = [
+        Field::new(10, "dropped", "long", true),
+        Field::new(20, "metric", "int", true),
+        Field::new(30, "kept", "long", true),
+    ];
+    let old_batch = RecordBatch::try_new(
+        arrow_schema(&old_fields)?,
+        vec![
+            Arc::new(Int64Array::from(vec![100, 200, 300])),
+            Arc::new(Int32Array::from(vec![7, 8, 9])),
+            Arc::new(Int64Array::from(vec![11, 22, 33])),
+        ],
+    )?;
+    let mut raw = write_parquet(&old_batch)?;
+    // Corrupt physical column 0 (dropped field 10) so reading without ProjectionMask fails.
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(raw.clone()))?;
+    let (start, len) = reader.metadata().row_group(0).column(0).byte_range();
+    raw[start as usize..(start + len) as usize].fill(0);
+    let bytes = Bytes::from(raw);
+    let data = file("evolved", &bytes, 3);
+
+    // Evolved projection: added initial-default (40), reordered kept (30 before 20),
+    // widened & renamed (20), added optional null (50), and synthesized v3 lineage.
+    let mut evolved = vec![
+        Field {
+            initial_default: json!("seed"),
+            write_default: json!("seed"),
+            ..Field::new(40, "added_req", "string", true)
+        },
+        Field::new(30, "kept_first", "long", true),
+        Field::new(20, "metric_long", "long", true),
+        Field::new(50, "added_opt", "int", false),
+    ];
+    evolved.extend(lineage_fields());
+
+    assert!(validate_readability(bytes.clone(), &data, &evolved).is_err());
+
+    let table = TableMetadata::new(
+        3,
+        "7c658bbd-c066-4702-aefe-6d17a435ec33",
+        "s3://lake",
+        0,
+        &evolved[..4],
+    )?;
+    // Empty delete mask fast path + ProjectionMask by PARQUET:field_id.
+    let rows = scan(&table, std::slice::from_ref(&data), &evolved, |_| {
+        Ok(bytes.clone())
+    })?;
+    let b = &rows[0];
+    let added_req = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(
+        (0..3).map(|i| added_req.value(i)).collect::<Vec<_>>(),
+        ["seed", "seed", "seed"]
+    );
+    assert_eq!(column(b, 1), [11, 22, 33]);
+    assert_eq!(column(b, 2), [7, 8, 9]);
+    assert_eq!(b.column(3).null_count(), 3);
+    assert_eq!(column(b, 4), [200, 201, 202]);
+    assert_eq!(column(b, 5), [7, 7, 7]);
+
+    // Projecting ONLY default/lineage columns (empty ProjectionMask roots) skips all pages.
+    let defaults_only = [&evolved[0], &evolved[4]];
+    let only = read_parquet(
+        bytes.clone(),
+        &data,
+        &[defaults_only[0].clone(), defaults_only[1].clone()],
+    )?;
+    assert_eq!(only[0].num_rows(), 3);
+    assert_eq!(column(&only[0], 1), [200, 201, 202]);
+
+    // Equality delete on kept column (id=30) still applies under evolved projection.
+    let eq_bytes = Bytes::from(write_parquet(&batch(
+        &evolved[1..2],
+        vec![vec![Some(22)]],
+    )?)?);
+    let eq = Entry {
+        content: 2,
+        sequence: 8,
+        equality_ids: vec![30],
+        ..file("eq", &eq_bytes, 1)
+    };
+    let filtered = scan(&table, &[data, eq], &evolved, |path| {
+        Ok(if path == "eq" {
+            eq_bytes.clone()
+        } else {
+            bytes.clone()
+        })
+    })?;
+    assert_eq!(column(&filtered[0], 1), [11, 33]);
+    assert_eq!(column(&filtered[0], 2), [7, 9]);
+    assert_eq!(column(&filtered[0], 4), [200, 202]);
+    Ok(())
+}
+
+#[test]
+fn streamed_stats_handle_all_null_all_nan_f32_and_empty_writes() -> Result<()> {
+    use arrow_array::Float32Array;
+    use arrow_array::Int32Array;
+
+    let fields = [
+        Field::new(1, "late", "int", false),
+        Field::new(2, "f32v", "float", false),
+        Field::new(3, "all_nan", "double", false),
+        Field::new(4, "all_null", "long", false),
+    ];
+    let schema = arrow_schema(&fields)?;
+    let b1 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![None, None])),
+            Arc::new(Float32Array::from(vec![Some(f32::NAN), None])),
+            Arc::new(Float64Array::from(vec![Some(f64::NAN), None])),
+            Arc::new(Int64Array::from(vec![None, None])),
+        ],
+    )?;
+    let b2 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(10), Some(-5)])),
+            Arc::new(Float32Array::from(vec![Some(0.0), Some(-0.0)])),
+            Arc::new(Float64Array::from(vec![Some(f64::NAN), Some(f64::NAN)])),
+            Arc::new(Int64Array::from(vec![None, None])),
+        ],
+    )?;
+    let b3 = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![None])),
+            Arc::new(Float32Array::from(vec![Some(2.5)])),
+            Arc::new(Float64Array::from(vec![None])),
+            Arc::new(Int64Array::from(vec![None])),
+        ],
+    )?;
+    let w = write_data_file(&fields, &[b1, b2, b3], ParquetCompression::Zstd)?;
+    assert_eq!(w.record_count, 5);
+    assert_eq!(w.value_counts, [(1, 5), (2, 5), (3, 5), (4, 5)].into());
+    assert_eq!(w.null_value_counts, [(1, 3), (2, 1), (3, 2), (4, 5)].into());
+    assert_eq!(w.nan_value_counts, [(2, 1), (3, 3)].into());
+    assert_eq!(w.lower_bounds[&1], (-5i32).to_le_bytes());
+    assert_eq!(w.upper_bounds[&1], 10i32.to_le_bytes());
+    assert_eq!(w.lower_bounds[&2], (-0.0f32).to_le_bytes());
+    assert_eq!(w.upper_bounds[&2], 2.5f32.to_le_bytes());
+    assert!(!w.lower_bounds.contains_key(&3));
+    assert!(!w.upper_bounds.contains_key(&3));
+    assert!(!w.lower_bounds.contains_key(&4));
+    assert!(!w.upper_bounds.contains_key(&4));
+
+    let empty = write_data_file(&fields, &[], ParquetCompression::Uncompressed)?;
+    assert_eq!(empty.record_count, 0);
+    assert_eq!(empty.value_counts, [(1, 0), (2, 0), (3, 0), (4, 0)].into());
+    assert_eq!(
+        empty.null_value_counts,
+        [(1, 0), (2, 0), (3, 0), (4, 0)].into()
+    );
+    assert_eq!(empty.nan_value_counts, [(2, 0), (3, 0)].into());
+    assert!(empty.lower_bounds.is_empty());
+    assert!(empty.upper_bounds.is_empty());
+    Ok(())
+}

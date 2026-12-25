@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Flat Iceberg schemas. Metadata retains unprojected JSON attributes.
+//! Iceberg schemas. Metadata retains unprojected JSON attributes.
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fmt;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -67,32 +69,185 @@ impl Schema {
         ensure!(self.schema_type == "struct", "schema type must be struct");
         ensure!(self.schema_id >= 0, "invalid schema ID {}", self.schema_id);
         let mut ids = BTreeSet::new();
+        let mut identifiers = BTreeSet::new();
         let mut names = BTreeSet::new();
-        for f in &self.fields {
+        for column in columns(&self.fields) {
             ensure!(
-                f.id > 0
-                    && f.id < 2147483448
-                    && ids.insert(f.id)
-                    && !f.name.is_empty()
-                    && names.insert(&f.name),
-                "invalid field ID or name"
+                (1..2147483448).contains(&column.id) && ids.insert(column.id),
+                "invalid or duplicate field ID {}",
+                column.id
             );
-            f.default_literal()?;
-            f.parse_default(&f.write_default)?;
+            if let Some(f) = column.field {
+                ensure!(
+                    !f.name.is_empty() && names.insert((column.parent, &f.name)),
+                    "invalid or duplicate field name"
+                );
+                if !f.initial_default.is_null() {
+                    f.default_literal()?;
+                }
+                if !f.write_default.is_null() {
+                    f.parse_default(&f.write_default)?;
+                }
+            }
+            if let Some(ty) = column.ty.as_primitive() {
+                validate_primitive(ty)?;
+                if column.required_path && !matches!(ty, "float" | "double" | "unknown") {
+                    identifiers.insert(column.id);
+                }
+            }
         }
-        let mut seen_ident = BTreeSet::new();
-        for &id in &self.identifier_field_ids {
-            ensure!(
-                id >= 0
-                    && seen_ident.insert(id)
-                    && self.fields.iter().any(|f| f.id == id
-                        && f.required
-                        && !matches!(f.ty.as_str(), "float" | "double")),
-                "invalid identifier field"
-            );
+        for id in &self.identifier_field_ids {
+            ensure!(identifiers.remove(id), "invalid identifier field");
         }
         Ok(())
     }
+
+    /// Highest assigned ID, including list elements and map keys and values.
+    pub fn max_field_id(&self) -> i32 {
+        max_field_id(&self.fields)
+    }
+}
+
+pub(crate) fn max_field_id(fields: &[Field]) -> i32 {
+    columns(fields).into_iter().map(|c| c.id).max().unwrap_or(0)
+}
+
+/// Iceberg encodes primitive names as strings and nested types as tagged objects.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "kebab-case"
+)]
+pub enum IcebergType {
+    Struct {
+        fields: Vec<Field>,
+    },
+    List {
+        element_id: i32,
+        element: Box<IcebergType>,
+        element_required: bool,
+    },
+    Map {
+        key_id: i32,
+        key: Box<IcebergType>,
+        value_id: i32,
+        value: Box<IcebergType>,
+        value_required: bool,
+    },
+    #[serde(untagged)]
+    Primitive(String),
+}
+
+impl IcebergType {
+    pub fn as_primitive(&self) -> Option<&str> {
+        match self {
+            Self::Primitive(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Primitive(s) => s,
+            Self::Struct { .. } => "struct",
+            Self::List { .. } => "list",
+            Self::Map { .. } => "map",
+        }
+    }
+}
+
+impl From<&str> for IcebergType {
+    fn from(s: &str) -> Self {
+        Self::Primitive(s.to_owned())
+    }
+}
+impl From<String> for IcebergType {
+    fn from(s: String) -> Self {
+        Self::Primitive(s)
+    }
+}
+impl fmt::Display for IcebergType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl PartialEq<str> for IcebergType {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+impl PartialEq<&str> for IcebergType {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
+    }
+}
+
+// Collection slots have IDs but are not named fields. A required identifier
+// path can pass through required structs only, never through a collection.
+pub(crate) struct Column<'a> {
+    pub id: i32,
+    pub parent: Option<i32>,
+    pub field: Option<&'a Field>,
+    ty: &'a IcebergType,
+    required_path: bool,
+}
+
+pub(crate) fn columns(fields: &[Field]) -> Vec<Column<'_>> {
+    fn visit<'a>(out: &mut Vec<Column<'a>>, column: Column<'a>) {
+        let parent = Some(column.id);
+        let required = column.required_path;
+        let ty = column.ty;
+        out.push(column);
+        let slot = |id, ty| Column {
+            id,
+            parent,
+            ty,
+            field: None,
+            required_path: false,
+        };
+        match ty {
+            IcebergType::Primitive(_) => (),
+            IcebergType::Struct { fields } => visit_fields(out, fields, parent, required),
+            IcebergType::List {
+                element_id,
+                element,
+                ..
+            } => visit(out, slot(*element_id, element)),
+            IcebergType::Map {
+                key_id,
+                key,
+                value_id,
+                value,
+                ..
+            } => {
+                visit(out, slot(*key_id, key));
+                visit(out, slot(*value_id, value));
+            }
+        }
+    }
+    fn visit_fields<'a>(
+        out: &mut Vec<Column<'a>>,
+        fields: &'a [Field],
+        parent: Option<i32>,
+        required: bool,
+    ) {
+        for field in fields {
+            visit(
+                out,
+                Column {
+                    id: field.id,
+                    parent,
+                    field: Some(field),
+                    ty: &field.ty,
+                    required_path: required && field.required,
+                },
+            );
+        }
+    }
+    let mut out = Vec::new();
+    visit_fields(&mut out, fields, None, true);
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -102,7 +257,7 @@ pub struct Field {
     pub name: String,
     pub required: bool,
     #[serde(rename = "type")]
-    pub ty: String,
+    pub ty: IcebergType,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub initial_default: Value,
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -165,15 +320,95 @@ pub fn decimal_type(ty: &str) -> Option<(u8, i8)> {
     ((1..=38).contains(&p) && (0..=p as i8).contains(&s)).then_some((p, s))
 }
 
-pub(crate) fn can_promote(from: &str, to: &str) -> bool {
-    from == to
-        || matches!((from, to), ("int", "long") | ("float", "double"))
-        || matches!((decimal_type(from),decimal_type(to)),
-            (Some((p,s)), Some((q,t))) if p <= q && s == t)
+fn validate_primitive(ty: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            ty,
+            "boolean"
+                | "int"
+                | "long"
+                | "float"
+                | "double"
+                | "string"
+                | "binary"
+                | "uuid"
+                | "date"
+                | "time"
+                | "timestamp"
+                | "timestamptz"
+                | "timestamp_ns"
+                | "timestamptz_ns"
+                | "unknown"
+        ) || fixed_width(ty).is_some()
+            || decimal_type(ty).is_some(),
+        "unsupported field type {ty}"
+    );
+    Ok(())
+}
+
+fn can_promote(from: &IcebergType, to: &IcebergType) -> bool {
+    use IcebergType::*;
+    match (from, to) {
+        (Struct { fields: old }, Struct { fields }) => {
+            let previous: BTreeMap<_, _> = old.iter().map(|f| (f.id, f)).collect();
+            fields
+                .iter()
+                .all(|f| f.validate_evolution(previous.get(&f.id).copied()).is_ok())
+        }
+        (
+            List {
+                element_id: a,
+                element: old,
+                element_required: required,
+            },
+            List {
+                element_id: b,
+                element,
+                element_required,
+            },
+        ) => a == b && (*required || !element_required) && can_promote(old, element),
+        (
+            Map {
+                key_id: a,
+                key: old_key,
+                value_id: b,
+                value: old_value,
+                value_required: required,
+            },
+            Map {
+                key_id,
+                key,
+                value_id,
+                value,
+                value_required,
+            },
+        ) => {
+            a == key_id
+                && b == value_id
+                && (*required || !value_required)
+                && can_promote(old_key, key)
+                && can_promote(old_value, value)
+        }
+        (Primitive(from), Primitive(to)) => {
+            let (from, to) = (from.as_str(), to.as_str());
+            from == to
+                || matches!((from, to), ("int", "long") | ("float", "double"))
+                || matches!(
+                    (decimal_type(from), decimal_type(to)),
+                    (Some((p, s)), Some((q, t))) if p <= q && s == t
+                )
+        }
+        _ => false,
+    }
 }
 
 impl Field {
-    pub fn new(id: i32, name: impl Into<String>, ty: impl Into<String>, required: bool) -> Self {
+    pub fn new(
+        id: i32,
+        name: impl Into<String>,
+        ty: impl Into<IcebergType>,
+        required: bool,
+    ) -> Self {
         Self {
             id,
             name: name.into(),
@@ -213,32 +448,17 @@ impl Field {
     }
     pub(crate) fn parse_default(&self, v: &Value) -> Result<Literal> {
         let text = || v.as_str().context("expected string default");
-        let ty = self.ty.as_str();
-        ensure!(
-            matches!(
-                ty,
-                "boolean"
-                    | "int"
-                    | "long"
-                    | "float"
-                    | "double"
-                    | "string"
-                    | "binary"
-                    | "uuid"
-                    | "date"
-                    | "time"
-                    | "timestamp"
-                    | "timestamptz"
-            ) || fixed_width(ty).is_some()
-                || decimal_type(ty).is_some(),
-            "unsupported field type {ty}"
-        );
+        let Some(ty) = self.ty.as_primitive() else {
+            ensure!(v.is_null(), "non-null nested defaults are unsupported");
+            return Ok(Literal::Null);
+        };
+        validate_primitive(ty)?;
         if v.is_null() {
             return Ok(Literal::Null);
         }
         Ok(match ty {
             "boolean" => Literal::Boolean(v.as_bool().context("expected boolean")?),
-            "int" => Literal::Int(serde_json::from_value(v.clone())?),
+            "int" => Literal::Int(i32::deserialize(v)?),
             "long" => Literal::Long(v.as_i64().context("expected long")?),
             "float" => {
                 let n = v.as_f64().context("expected float")? as f32;
@@ -255,13 +475,14 @@ impl Field {
                 let t = time::Time::parse(text()?, &Iso8601::DEFAULT)?;
                 Literal::Time((t - time::Time::MIDNIGHT).whole_microseconds().try_into()?)
             }
-            "timestamp" | "timestamptz" => {
-                let t = if ty == "timestamp" {
+            "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns" => {
+                let t = if matches!(ty, "timestamp" | "timestamp_ns") {
                     time::PrimitiveDateTime::parse(text()?, &Iso8601::DEFAULT)?.assume_utc()
                 } else {
                     OffsetDateTime::parse(text()?, &Rfc3339)?
                 };
-                Literal::Timestamp(t.unix_timestamp_nanos().div_euclid(1000).try_into()?)
+                let divisor = if ty.ends_with("_ns") { 1 } else { 1000 };
+                Literal::Timestamp(t.unix_timestamp_nanos().div_euclid(divisor).try_into()?)
             }
             _ if ty == "binary" || fixed_width(ty).is_some() => {
                 let hex = text()?;
@@ -357,9 +578,11 @@ pub fn decode_bound(bytes: &[u8], ty: &str) -> Option<Literal> {
         "time" if bytes.len() == 8 => {
             Some(Literal::Time(i64::from_le_bytes(bytes.try_into().ok()?)))
         }
-        "timestamp" | "timestamptz" if bytes.len() == 8 => Some(Literal::Timestamp(
-            i64::from_le_bytes(bytes.try_into().ok()?),
-        )),
+        "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns" if bytes.len() == 8 => {
+            Some(Literal::Timestamp(i64::from_le_bytes(
+                bytes.try_into().ok()?,
+            )))
+        }
         "float" if bytes.len() == 4 => {
             Some(Literal::Float(f32::from_le_bytes(bytes.try_into().ok()?)))
         }

@@ -18,20 +18,34 @@ use anyhow::Result;
 use anyhow::ensure;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::fixed_width;
+use serde_json::Value;
 
 use crate::WriteOrigin;
 use crate::check_managed_table_write;
 
+fn contains_fixed(ty: &Value) -> bool {
+    if let Some(name) = ty.as_str() {
+        return fixed_width(name).is_some();
+    }
+    match ty["type"].as_str() {
+        Some("struct") => ty["fields"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|f| contains_fixed(&f["type"]))),
+        Some("list") => contains_fixed(&ty["element"]),
+        Some("map") => contains_fixed(&ty["key"]) || contains_fixed(&ty["value"]),
+        _ => false,
+    }
+}
+
 pub fn validate_compaction(table: &TableMetadata, managed: bool) -> Result<()> {
     if managed {
-        for schema in table.json()["schemas"].as_array().unwrap() {
-            for f in schema["fields"].as_array().unwrap() {
-                ensure!(
-                    fixed_width(f["type"].as_str().unwrap()).is_none(),
-                    "managed compaction cannot rewrite fixed fields"
-                );
-            }
-        }
+        let schemas = table.json()["schemas"]
+            .as_array()
+            .context("missing schemas")?;
+        ensure!(
+            !schemas.iter().any(contains_fixed),
+            "managed compaction cannot rewrite fixed fields"
+        );
     }
     Ok(())
 }
@@ -93,6 +107,28 @@ pub fn require_quiescence(compaction: Maintenance, expiration: Maintenance) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_compaction_checks_leaves() -> Result<()> {
+        for leaf in ["string", "fixed[8]"] {
+            let field = serde_json::from_value(serde_json::json!({
+                "id":1,"name":"m","required":false,"type":{"type":"map","key-id":2,"key":"int",
+                "value-id":3,"value-required":false,"value":{"type":"list","element-id":4,
+                "element-required":true,"element":{"type":"struct","fields":[
+                    {"id":5,"name":"x","required":true,"type":leaf}]}}}
+            }))?;
+            let table = TableMetadata::new(
+                2,
+                "6f60799c-b802-4ead-9d91-d322e4d6c094",
+                "s3://a/b",
+                0,
+                &[field],
+            )?;
+            validate_compaction(&table, false)?;
+            assert_eq!(validate_compaction(&table, true).is_ok(), leaf == "string");
+        }
+        Ok(())
+    }
+
     #[test]
     fn fixed_and_headroom() -> Result<()> {
         for format in [2, 3] {
