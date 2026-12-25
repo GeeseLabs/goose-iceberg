@@ -47,6 +47,7 @@ use uuid::Uuid;
 
 use crate::Catalog;
 use crate::CatalogError;
+use crate::CommitBase;
 use crate::CommitOptions;
 use crate::Conflict;
 use crate::CreateViewRequest;
@@ -57,7 +58,7 @@ use crate::ReplaceViewRequest;
 use crate::ViewCatalog;
 use crate::WriteOrigin;
 use crate::check_managed_table_write;
-use crate::validate_transition;
+use crate::validate_transition_with_options;
 
 const POINTER_FORMAT_VERSION: u32 = 1;
 const NAMESPACE_FORMAT_VERSION: u32 = 1;
@@ -92,6 +93,15 @@ pub enum ConditionalWrite {
 /// and `If-Match: <etag>`) and single-request versioned reads returning the
 /// payload together with its entity tag.
 pub trait CasObjectStore: ObjectIO {
+    /// Check existence without reading a body when the backend supports stat.
+    fn exists(&self, key: &str) -> Result<bool, S3CasError> {
+        match self.get_with_etag(key).map_err(S3CasError::from) {
+            Ok(object) => Ok(object.is_some()),
+            Err(S3CasError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Read an object together with its current entity tag in a single request.
     /// Returns `Ok(None)` when the object does not exist.
     fn get_with_etag(&self, path: &str) -> Result<Option<VersionedObject>>;
@@ -111,6 +121,16 @@ pub trait CasObjectStore: ObjectIO {
 
     /// Delete an object. Deleting a missing object must succeed.
     fn delete(&self, path: &str) -> Result<()>;
+
+    /// Delete multiple objects. Deleting a missing object must succeed.
+    ///
+    /// Backends supporting batch or concurrent deletion can override this method.
+    fn delete_many(&self, keys: &[String]) -> Result<(), S3CasError> {
+        for key in keys {
+            self.delete(key).map_err(S3CasError::from)?;
+        }
+        Ok(())
+    }
 
     /// Conditionally delete an object only if its current ETag matches `expected_etag`.
     ///
@@ -216,6 +236,10 @@ impl fmt::Display for TableIdent {
 /// Typed catalog errors returned by [`S3CasCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum S3CasError {
+    NotFound(String),
+    Operation(String),
+    Uncertain(String),
+    Ownership(CatalogError),
     InvalidIdentifier(String),
     NamespaceAlreadyExists(Namespace),
     NamespaceNotFound(Namespace),
@@ -239,6 +263,10 @@ pub enum S3CasError {
 impl fmt::Display for S3CasError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotFound(path) => write!(f, "object not found: {path}"),
+            Self::Operation(detail) => f.write_str(detail),
+            Self::Uncertain(detail) => write!(f, "publication uncertain: {detail}"),
+            Self::Ownership(error) => error.fmt(f),
             Self::InvalidIdentifier(detail) => write!(f, "invalid catalog identifier: {detail}"),
             Self::NamespaceAlreadyExists(ns) => write!(f, "namespace already exists: {ns}"),
             Self::NamespaceNotFound(ns) => write!(f, "namespace not found: {ns}"),
@@ -267,6 +295,20 @@ impl fmt::Display for S3CasError {
 }
 
 impl std::error::Error for S3CasError {}
+
+impl From<anyhow::Error> for S3CasError {
+    fn from(error: anyhow::Error) -> Self {
+        if error.is::<DurabilityUncertain>() {
+            Self::Uncertain(format!("{error:#}"))
+        } else if let Some(err) = error.downcast_ref::<CatalogError>() {
+            Self::Ownership(err.clone())
+        } else {
+            error
+                .downcast::<Self>()
+                .unwrap_or_else(|e| Self::Operation(format!("{e:#}")))
+        }
+    }
+}
 
 /// On-store namespace marker document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,10 +447,7 @@ impl S3CasCatalog {
     /// Return whether `namespace` exists.
     pub fn namespace_exists(&self, namespace: &Namespace) -> Result<bool> {
         validate_namespace(namespace)?;
-        Ok(self
-            .store
-            .get_with_etag(&self.namespace_marker_path(namespace))?
-            .is_some())
+        Ok(self.store.exists(&self.namespace_marker_path(namespace))?)
     }
 
     /// Load namespace properties and the marker's current ETag.
@@ -575,7 +614,12 @@ impl S3CasCatalog {
         }
         let table_location = extract_table_location(metadata)?;
         let table_uuid = extract_table_uuid(metadata)?;
-        validate_transition(self.store.as_ref(), None, metadata)?;
+        validate_transition_with_options(
+            self.store.as_ref(),
+            None,
+            metadata,
+            &CommitOptions::default(),
+        )?;
 
         let metadata_bytes = metadata.to_bytes()?;
         let metadata_location = self.stage_metadata(&table_location, 1, &metadata_bytes)?;
@@ -646,10 +690,7 @@ impl S3CasCatalog {
     /// Return whether `ident` exists in the catalog.
     pub fn table_exists(&self, ident: &TableIdent) -> Result<bool> {
         validate_ident(ident)?;
-        Ok(self
-            .store
-            .get_with_etag(&self.table_pointer_path(ident))?
-            .is_some())
+        Ok(self.store.exists(&self.table_pointer_path(ident))?)
     }
 
     /// List all tables directly under `namespace`.
@@ -735,21 +776,74 @@ impl S3CasCatalog {
             .into());
         }
 
+        let loaded = self.commit_loaded(ident, &loaded, next, options)?;
+        Ok(CommittedTable {
+            ident: loaded.ident,
+            etag: loaded.etag,
+            pointer: loaded.pointer,
+            metadata: loaded.metadata,
+        })
+    }
+
+    /// Commit against an unmodified result of [`Self::load_table`]. The ETag
+    /// guards the mutable pointer. Metadata files always have immutable names.
+    pub fn commit_table_from_loaded(
+        &self,
+        ident: &TableIdent,
+        loaded: &LoadedTable,
+        next: &TableMetadata,
+        options: &CommitOptions,
+    ) -> Result<LoadedTable, S3CasError> {
+        self.commit_loaded(ident, loaded, next, options)
+            .map_err(Into::into)
+    }
+
+    fn commit_loaded(
+        &self,
+        ident: &TableIdent,
+        loaded: &LoadedTable,
+        next: &TableMetadata,
+        options: &CommitOptions,
+    ) -> Result<LoadedTable> {
+        validate_ident(ident)?;
+        ensure!(
+            ident == &loaded.ident
+                && !loaded.etag.is_empty()
+                && loaded.pointer.format_version == POINTER_FORMAT_VERSION
+                && loaded.pointer.table_uuid == extract_table_uuid(&loaded.metadata)?,
+            "wrong loaded table"
+        );
         check_managed_table_write(&ident.to_string(), &loaded.metadata, &options.write_origin)?;
         check_managed_table_write(&ident.to_string(), next, &options.write_origin)?;
 
         let prior_location = extract_table_location(&loaded.metadata)?;
         let next_location = extract_table_location(next)?;
         ensure!(prior_location == next_location, "wrong table location");
-        validate_transition(self.store.as_ref(), Some(&loaded.metadata), next)?;
+        validate_transition_with_options(
+            self.store.as_ref(),
+            Some(&loaded.metadata),
+            next,
+            options,
+        )?;
+        self.publish(ident, &loaded.pointer, &loaded.etag, next, next.to_bytes()?)
+    }
 
-        let next_version = loaded
-            .pointer
+    fn publish(
+        &self,
+        ident: &TableIdent,
+        prior: &TablePointer,
+        expected_etag: &str,
+        next: &TableMetadata,
+        metadata_bytes: Vec<u8>,
+    ) -> Result<LoadedTable> {
+        let next_location = extract_table_location(next)?;
+
+        let next_version = prior
             .metadata_version
             .checked_add(1)
             .context("metadata version overflow")?;
         let next_uuid = extract_table_uuid(next)?;
-        let metadata_bytes = next.to_bytes()?;
+        ensure!(prior.table_uuid == next_uuid, "wrong table UUID");
         let metadata_location =
             self.stage_metadata(&next_location, next_version, &metadata_bytes)?;
 
@@ -758,7 +852,7 @@ impl S3CasCatalog {
             table_uuid: next_uuid,
             metadata_version: next_version,
             metadata_location: metadata_location.clone(),
-            previous_metadata_location: Some(loaded.pointer.metadata_location),
+            previous_metadata_location: Some(prior.metadata_location.clone()),
         };
         let pointer_path = self.table_pointer_path(ident);
         let pointer_bytes = serde_json::to_vec(&pointer)?;
@@ -767,7 +861,8 @@ impl S3CasCatalog {
             .store
             .put_if_match(&pointer_path, expected_etag, &pointer_bytes)
         {
-            Ok(ConditionalWrite::Written { etag }) => Ok(CommittedTable {
+            Ok(ConditionalWrite::Written { etag }) => Ok(LoadedTable {
+                raw_metadata: metadata_bytes,
                 ident: ident.clone(),
                 etag,
                 pointer,
@@ -858,8 +953,9 @@ impl S3CasCatalog {
         }
 
         if let Some(prefix) = purge_prefix {
-            for path in self.store.list_prefix(&prefix)? {
-                let _ = self.store.delete(&path);
+            let to_delete = self.store.list_prefix(&prefix)?;
+            if !to_delete.is_empty() {
+                let _ = self.store.delete_many(&to_delete);
             }
         }
         Ok(())
@@ -976,7 +1072,7 @@ impl S3CasCatalog {
     /// Return whether a view at `ident` exists in the catalog.
     pub fn view_exists(&self, ident: &TableIdent) -> Result<bool> {
         validate_ident(ident)?;
-        Ok(self.store.get_with_etag(&self.view_path(ident))?.is_some())
+        Ok(self.store.exists(&self.view_path(ident))?)
     }
 
     /// Atomically create an Iceberg View Spec v1 entry using `If-None-Match: *`.
@@ -1333,6 +1429,30 @@ impl S3CasTableHandle {
         &self.catalog
     }
 
+    fn publish(
+        &self,
+        pointer: &TablePointer,
+        etag: &str,
+        next: &TableMetadata,
+        bytes: Vec<u8>,
+    ) -> Result<String> {
+        match self
+            .catalog
+            .publish(&self.ident, pointer, etag, next, bytes)
+        {
+            Ok(table) => Ok(table.etag),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<S3CasError>(),
+                    Some(S3CasError::CommitConflict { .. })
+                ) =>
+            {
+                Err(Conflict.into())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn compare_and_swap_inner(
         &self,
         expected: Option<&str>,
@@ -1397,34 +1517,7 @@ impl S3CasTableHandle {
                 let prior_metadata = TableMetadata::parse(&prior_raw)?;
                 check_managed_table_write(&self.table_name(), &prior_metadata, origin)?;
                 check_managed_table_write(&self.table_name(), &next, origin)?;
-                ensure!(prior_pointer.table_uuid == next_uuid, "wrong table UUID");
-                let next_version = prior_pointer
-                    .metadata_version
-                    .checked_add(1)
-                    .context("metadata version overflow")?;
-                let metadata_location =
-                    self.catalog
-                        .stage_metadata(&self.location, next_version, metadata)?;
-                let pointer = TablePointer {
-                    format_version: POINTER_FORMAT_VERSION,
-                    table_uuid: next_uuid,
-                    metadata_version: next_version,
-                    metadata_location: metadata_location.clone(),
-                    previous_metadata_location: Some(prior_pointer.metadata_location),
-                };
-                let pointer_bytes = serde_json::to_vec(&pointer)?;
-                match self.catalog.store.put_if_match(
-                    &self.pointer_path,
-                    expected_etag,
-                    &pointer_bytes,
-                ) {
-                    Ok(ConditionalWrite::Written { etag }) => Ok(etag),
-                    Ok(ConditionalWrite::PreconditionFailed) => {
-                        let _ = self.catalog.store.delete(&metadata_location);
-                        Err(Conflict.into())
-                    }
-                    Err(err) => Err(err.context(DurabilityUncertain)),
-                }
+                self.publish(&prior_pointer, expected_etag, &next, metadata.to_vec())
             }
         }
     }
@@ -1437,6 +1530,13 @@ impl ObjectIO for S3CasTableHandle {
 
     fn get(&self, path: &str) -> Result<Vec<u8>> {
         self.catalog.store.get(path)
+    }
+
+    fn get_many(&self, paths: &[&str]) -> Result<Vec<Vec<u8>>> {
+        self.catalog.store.get_many(paths)
+    }
+    fn object_key(&self, path: &str) -> Result<String> {
+        self.catalog.store.object_key(path)
     }
 
     fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
@@ -1464,6 +1564,32 @@ impl Catalog for S3CasTableHandle {
         let pointer = parse_table_pointer(&self.pointer_path, &obj.bytes)?;
         let raw_metadata = self.catalog.store.get(&pointer.metadata_location)?;
         Ok(Some((obj.etag, raw_metadata)))
+    }
+
+    fn load_for_commit(&self) -> Result<Option<CommitBase<'_>>> {
+        let loaded = match self.catalog.load_table(&self.ident) {
+            Ok(loaded) => loaded,
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<S3CasError>(),
+                    Some(S3CasError::TableNotFound(_))
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        ensure!(
+            self.same_location(&extract_table_location(&loaded.metadata)?)?,
+            "wrong table location"
+        );
+        Ok(Some(CommitBase {
+            version: loaded.etag,
+            metadata: loaded.metadata,
+            publish: Box::new(move |etag, _, next, _| {
+                self.publish(&loaded.pointer, etag, next, next.to_bytes()?)
+            }),
+        }))
     }
 
     fn default_write_origin(&self) -> WriteOrigin {

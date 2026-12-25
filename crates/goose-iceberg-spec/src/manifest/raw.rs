@@ -25,6 +25,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
+use apache_avro::Schema;
+use apache_avro::schema::ResolvedSchema;
 use apache_avro::types::Value as Datum;
 use serde_json::Value;
 use serde_json::json;
@@ -347,6 +349,8 @@ pub fn encode_manifest_list(
     parent_snapshot_id: Option<i64>,
     sequence_number: i64,
 ) -> Result<Vec<u8>> {
+    let mut blocks = Avro::default();
+    let mut block_count = 0u64;
     let mut body = Avro::default();
     for e in entries {
         let added_files = e
@@ -413,8 +417,15 @@ pub fn encode_manifest_list(
         if format_version >= 3 {
             write_opt_i64(&mut body, e.first_row_id);
         }
+        block_count += 1;
+        if block_count == 4096 || body.0.len() >= 8 << 20 {
+            blocks.append_deflate(&mut body, block_count, RAW_SYNC_MARKER)?;
+            block_count = 0;
+        }
     }
+    blocks.append_deflate(&mut body, block_count, RAW_SYNC_MARKER)?;
     let metadata = [
+        ("avro.codec", "deflate".to_owned()),
         ("snapshot-id", snapshot_id.to_string()),
         (
             "parent-snapshot-id",
@@ -425,33 +436,34 @@ pub fn encode_manifest_list(
         ("sequence-number", sequence_number.to_string()),
         ("format-version", format_version.to_string()),
     ];
-    body.file_deflate(
+    let mut data = Avro::default().file(
         raw_manifest_list_schema(format_version),
         &metadata,
-        entries.len() as u64,
+        0,
         RAW_SYNC_MARKER,
-    )
+    );
+    data.extend(blocks.0);
+    Ok(data)
 }
 
 /// Decodes a v1/v2/v3 Iceberg manifest list Avro OCF byte buffer.
 pub fn decode_manifest_list(bytes: &[u8]) -> Result<Vec<RawManifestListEntry>> {
     let container = Container::open(bytes)?;
-    let (_, records) = container.records_raw()?;
+    let schema = Schema::parse_str(container.header("avro.schema")?)?;
+    let records = container.decode_blocks(&schema)?;
     let mut out = Vec::with_capacity(records.len());
     for record in records {
-        let fields = record_fields(record, "manifest list entry")?;
+        let fields = record_fields(&record, "manifest list entry")?;
         let partitions = match fields.get("partitions").map(unwrap_union) {
             Some(Datum::Array(items)) => {
                 let mut summaries = Vec::with_capacity(items.len());
                 for item in items {
-                    let sfields = record_fields_ref(item, "partition summary")?;
-                    let contains_null =
-                        match sfields.get("contains_null").copied().map(unwrap_union) {
-                            Some(Datum::Boolean(b)) => *b,
-                            _ => false,
-                        };
-                    let contains_nan = match sfields.get("contains_nan").copied().map(unwrap_union)
-                    {
+                    let sfields = record_fields(item, "partition summary")?;
+                    let contains_null = match sfields.get("contains_null").map(unwrap_union) {
+                        Some(Datum::Boolean(b)) => *b,
+                        _ => false,
+                    };
+                    let contains_nan = match sfields.get("contains_nan").map(unwrap_union) {
                         Some(Datum::Boolean(b)) => Some(*b),
                         _ => None,
                     };
@@ -495,6 +507,8 @@ pub fn encode_manifest(
     format_version: u8,
     user_metadata: &[(&str, String)],
 ) -> Result<Vec<u8>> {
+    let mut blocks = Avro::default();
+    let mut block_count = 0u64;
     let mut body = Avro::default();
     for entry in entries {
         ensure!(
@@ -546,19 +560,31 @@ pub fn encode_manifest(
         } else {
             write_opt_str(&mut body, df.referenced_data_file.as_deref());
         }
+        block_count += 1;
+        if block_count == 4096 || body.0.len() >= 8 << 20 {
+            blocks.append_deflate(&mut body, block_count, RAW_SYNC_MARKER)?;
+            block_count = 0;
+        }
     }
-    body.file_deflate(
+    blocks.append_deflate(&mut body, block_count, RAW_SYNC_MARKER)?;
+    let mut all_meta = Vec::with_capacity(user_metadata.len() + 1);
+    all_meta.push(("avro.codec", "deflate".to_owned()));
+    all_meta.extend_from_slice(user_metadata);
+    let mut data = Avro::default().file(
         raw_manifest_entry_schema(partition_fields, format_version),
-        user_metadata,
-        entries.len() as u64,
+        &all_meta,
+        0,
         RAW_SYNC_MARKER,
-    )
+    );
+    data.extend(blocks.0);
+    Ok(data)
 }
 
 /// Decodes a v1/v2/v3 Iceberg manifest Avro OCF byte buffer into its header metadata and entries.
 pub fn decode_manifest(bytes: &[u8]) -> Result<(RawManifestHeader, Vec<RawManifestEntry>)> {
     let container = Container::open(bytes)?;
-    let (schema_json, records) = container.records_raw()?;
+    let schema = Schema::parse_str(container.header("avro.schema")?)?;
+    let records = container.decode_blocks(&schema)?;
     let mut header = RawManifestHeader {
         metadata: container
             .metadata
@@ -568,11 +594,11 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<(RawManifestHeader, Vec<RawManife
         partition_field_ids: BTreeMap::new(),
         partition_decimals: BTreeMap::new(),
     };
-    extract_partition_schema_attrs(&schema_json, &mut header);
+    extract_partition_schema_attrs(&schema, &mut header)?;
 
     let mut out = Vec::with_capacity(records.len());
     for record in records {
-        let fields = record_fields(record, "manifest entry")?;
+        let fields = record_fields(&record, "manifest entry")?;
         let status = get_i32(&fields, "status").unwrap_or(1);
         let snapshot_id = get_i64(&fields, "snapshot_id");
         let sequence_number = get_i64(&fields, "sequence_number");
@@ -583,11 +609,11 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<(RawManifestHeader, Vec<RawManife
             .get("data_file")
             .map(unwrap_union)
             .context("manifest entry missing data_file")?;
-        let df_fields = record_fields_ref(df_val, "data_file")?;
+        let df_fields = record_fields(df_val, "data_file")?;
         let first_row_id = get_i64(&df_fields, "first_row_id").or(legacy_first_row_id);
 
         let mut partition = Vec::new();
-        if let Some(p_val) = df_fields.get("partition").copied().map(unwrap_union) {
+        if let Some(p_val) = df_fields.get("partition").map(unwrap_union) {
             match p_val {
                 Datum::Record(p_items) => {
                     for (k, v) in p_items {
@@ -636,54 +662,53 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<(RawManifestHeader, Vec<RawManife
     Ok((header, out))
 }
 
-fn unwrap_schema_option(ty: &Value) -> &Value {
-    if let Some(arr) = ty.as_array() {
-        for item in arr {
-            if item != "null" {
-                return item;
+fn extract_partition_schema_attrs<'a>(
+    schema: &'a Schema,
+    header: &mut RawManifestHeader,
+) -> Result<()> {
+    let resolved = ResolvedSchema::new(schema)?;
+    let inner = |ty: &'a Schema| {
+        let ty = match ty {
+            Schema::Union(union) => union
+                .variants()
+                .iter()
+                .find(|s| !matches!(s, Schema::Null))
+                .unwrap_or(ty),
+            _ => ty,
+        };
+        match ty {
+            Schema::Ref { name } => resolved.get_names().get(name).copied().unwrap_or(ty),
+            _ => ty,
+        }
+    };
+    let mut ty = schema;
+    for name in ["data_file", "partition"] {
+        let Schema::Record(record) = inner(ty) else {
+            return Ok(());
+        };
+        let Some(field) = record.fields.iter().find(|f| f.name == name) else {
+            return Ok(());
+        };
+        ty = &field.schema;
+    }
+    if let Schema::Record(record) = inner(ty) {
+        for field in &record.fields {
+            if let Some(id) = field
+                .custom_attributes
+                .get("field-id")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+            {
+                header.partition_field_ids.insert(id, field.name.clone());
+            }
+            if let Schema::Decimal(d) = inner(&field.schema)
+                && let (Ok(p), Ok(s)) = (u8::try_from(d.precision.get()), i8::try_from(d.scale))
+            {
+                header.partition_decimals.insert(field.name.clone(), (p, s));
             }
         }
     }
-    ty
-}
-
-fn extract_partition_schema_attrs(schema_json: &Value, header: &mut RawManifestHeader) {
-    let Some(df_field) = schema_json["fields"]
-        .as_array()
-        .and_then(|fs| fs.iter().find(|f| f["name"] == "data_file"))
-    else {
-        return;
-    };
-    let df_ty = unwrap_schema_option(&df_field["type"]);
-    let Some(part_field) = df_ty["fields"]
-        .as_array()
-        .and_then(|fs| fs.iter().find(|f| f["name"] == "partition"))
-    else {
-        return;
-    };
-    let part_ty = unwrap_schema_option(&part_field["type"]);
-    let Some(pfields) = part_ty["fields"].as_array() else {
-        return;
-    };
-    for pf in pfields {
-        let Some(name) = pf["name"].as_str() else {
-            continue;
-        };
-        if let Some(id) = pf["field-id"].as_i64().and_then(|v| i32::try_from(v).ok()) {
-            header.partition_field_ids.insert(id, name.to_owned());
-        }
-        let inner = unwrap_schema_option(&pf["type"]);
-        if inner["logicalType"] == "decimal"
-            && let (Some(p), Some(s)) = (
-                inner["precision"]
-                    .as_u64()
-                    .and_then(|v| u8::try_from(v).ok()),
-                inner["scale"].as_i64().and_then(|v| i8::try_from(v).ok()),
-            )
-        {
-            header.partition_decimals.insert(name.to_owned(), (p, s));
-        }
-    }
+    Ok(())
 }
 
 fn decode_partition_datum(
@@ -744,68 +769,56 @@ fn unwrap_union(mut d: &Datum) -> &Datum {
     d
 }
 
-fn record_fields(datum: Datum, label: &str) -> Result<BTreeMap<String, Datum>> {
+struct Fields<'a>(&'a [(String, Datum)]);
+
+fn record_fields<'a>(datum: &'a Datum, label: &str) -> Result<Fields<'a>> {
     match datum {
-        Datum::Record(fields) => Ok(fields.into_iter().collect()),
+        Datum::Record(fields) => Ok(Fields(fields)),
         _ => bail!("expected Avro record for {label}"),
     }
 }
 
-fn record_fields_ref<'a>(datum: &'a Datum, label: &str) -> Result<BTreeMap<&'a str, &'a Datum>> {
-    match datum {
-        Datum::Record(fields) => Ok(fields.iter().map(|(k, v)| (k.as_str(), v)).collect()),
-        _ => bail!("expected Avro record for {label}"),
+impl Fields<'_> {
+    fn get(&self, key: &str) -> Option<&Datum> {
+        self.0
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
     }
 }
 
-trait DatumLookup {
-    fn lookup(&self, key: &str) -> Option<&Datum>;
-}
-
-impl DatumLookup for BTreeMap<String, Datum> {
-    fn lookup(&self, key: &str) -> Option<&Datum> {
-        self.get(key)
-    }
-}
-
-impl DatumLookup for BTreeMap<&str, &Datum> {
-    fn lookup(&self, key: &str) -> Option<&Datum> {
-        self.get(key).copied()
-    }
-}
-
-fn get_string(map: &impl DatumLookup, key: &str) -> Option<String> {
-    match map.lookup(key).map(unwrap_union)? {
+fn get_string(map: &Fields<'_>, key: &str) -> Option<String> {
+    match map.get(key).map(unwrap_union)? {
         Datum::String(s) => Some(s.clone()),
         _ => None,
     }
 }
 
-fn get_bytes(map: &impl DatumLookup, key: &str) -> Option<Vec<u8>> {
-    match map.lookup(key).map(unwrap_union)? {
+fn get_bytes(map: &Fields<'_>, key: &str) -> Option<Vec<u8>> {
+    match map.get(key).map(unwrap_union)? {
         Datum::Bytes(b) | Datum::Fixed(_, b) => Some(b.clone()),
         _ => None,
     }
 }
 
-fn get_i32(map: &impl DatumLookup, key: &str) -> Option<i32> {
-    match map.lookup(key).map(unwrap_union)? {
+fn get_i32(map: &Fields<'_>, key: &str) -> Option<i32> {
+    match map.get(key).map(unwrap_union)? {
         Datum::Int(v) => Some(*v),
         Datum::Long(v) => i32::try_from(*v).ok(),
         _ => None,
     }
 }
 
-fn get_i64(map: &impl DatumLookup, key: &str) -> Option<i64> {
-    match map.lookup(key).map(unwrap_union)? {
+fn get_i64(map: &Fields<'_>, key: &str) -> Option<i64> {
+    match map.get(key).map(unwrap_union)? {
         Datum::Long(v) => Some(*v),
         Datum::Int(v) => Some(i64::from(*v)),
         _ => None,
     }
 }
 
-fn get_i64_vec(map: &impl DatumLookup, key: &str) -> Vec<i64> {
-    let Some(Datum::Array(items)) = map.lookup(key).map(unwrap_union) else {
+fn get_i64_vec(map: &Fields<'_>, key: &str) -> Vec<i64> {
+    let Some(Datum::Array(items)) = map.get(key).map(unwrap_union) else {
         return Vec::new();
     };
     items
@@ -818,8 +831,8 @@ fn get_i64_vec(map: &impl DatumLookup, key: &str) -> Vec<i64> {
         .collect()
 }
 
-fn get_i32_vec(map: &impl DatumLookup, key: &str) -> Vec<i32> {
-    let Some(Datum::Array(items)) = map.lookup(key).map(unwrap_union) else {
+fn get_i32_vec(map: &Fields<'_>, key: &str) -> Vec<i32> {
+    let Some(Datum::Array(items)) = map.get(key).map(unwrap_union) else {
         return Vec::new();
     };
     items
@@ -832,13 +845,13 @@ fn get_i32_vec(map: &impl DatumLookup, key: &str) -> Vec<i32> {
         .collect()
 }
 
-fn get_i64_map(map: &impl DatumLookup, key: &str) -> BTreeMap<i32, i64> {
+fn get_i64_map(map: &Fields<'_>, key: &str) -> BTreeMap<i32, i64> {
     let mut out = BTreeMap::new();
-    let Some(Datum::Array(items)) = map.lookup(key).map(unwrap_union) else {
+    let Some(Datum::Array(items)) = map.get(key).map(unwrap_union) else {
         return out;
     };
     for item in items {
-        let Ok(kv) = record_fields_ref(unwrap_union(item), "kv") else {
+        let Ok(kv) = record_fields(unwrap_union(item), "kv") else {
             continue;
         };
         if let (Some(k), Some(v)) = (get_i32(&kv, "key"), get_i64(&kv, "value")) {
@@ -848,13 +861,13 @@ fn get_i64_map(map: &impl DatumLookup, key: &str) -> BTreeMap<i32, i64> {
     out
 }
 
-fn get_bytes_map(map: &impl DatumLookup, key: &str) -> BTreeMap<i32, Vec<u8>> {
+fn get_bytes_map(map: &Fields<'_>, key: &str) -> BTreeMap<i32, Vec<u8>> {
     let mut out = BTreeMap::new();
-    let Some(Datum::Array(items)) = map.lookup(key).map(unwrap_union) else {
+    let Some(Datum::Array(items)) = map.get(key).map(unwrap_union) else {
         return out;
     };
     for item in items {
-        let Ok(kv) = record_fields_ref(unwrap_union(item), "kv") else {
+        let Ok(kv) = record_fields(unwrap_union(item), "kv") else {
             continue;
         };
         if let (Some(k), Some(v)) = (get_i32(&kv, "key"), get_bytes(&kv, "value")) {

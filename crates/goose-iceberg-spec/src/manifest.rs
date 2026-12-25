@@ -94,22 +94,23 @@ impl Avro {
         f.0
     }
 
-    fn file_deflate(
-        mut self,
-        schema: Value,
-        metadata: &[(&str, String)],
-        count: u64,
-        marker: [u8; 16],
-    ) -> Result<Vec<u8>> {
-        let mut all_meta = Vec::with_capacity(metadata.len() + 1);
-        all_meta.push(("avro.codec", "deflate".to_owned()));
-        all_meta.extend_from_slice(metadata);
-        if count > 0 {
-            let mut compressed = std::mem::take(&mut self.0);
-            apache_avro::Codec::Deflate(Default::default()).compress(&mut compressed)?;
-            self.0 = compressed;
+    fn append_deflate(&mut self, body: &mut Self, count: u64, marker: [u8; 16]) -> Result<()> {
+        if count != 0 {
+            ensure!(
+                body.0.len() <= MAX_BLOCK_BYTES,
+                "manifest block exceeds 64 MiB"
+            );
+            apache_avro::Codec::Deflate(Default::default()).compress(&mut body.0)?;
+            ensure!(
+                body.0.len() <= 16 << 20,
+                "compressed manifest block exceeds 16 MiB"
+            );
+            self.long(count);
+            self.bytes(&body.0);
+            self.0.extend(marker);
+            body.0.clear();
         }
-        Ok(self.file(schema, &all_meta, count, marker))
+        Ok(())
     }
 }
 fn field(id: u32, name: &str, ty: &str) -> Value {
@@ -156,7 +157,7 @@ fn entry_schema(v3: bool, partition: Vec<Value>, with_stats: bool) -> Value {
         ],
     )
 }
-fn list_schema(v3: bool, with_partitions: bool) -> Value {
+fn list_schema(v3: bool, with_partitions: bool, with_key: bool) -> Value {
     let mut fields = vec![
         field(500, "manifest_path", "string"),
         field(501, "manifest_length", "long"),
@@ -178,10 +179,13 @@ fn list_schema(v3: bool, with_partitions: bool) -> Value {
     if with_partitions {
         fields.push(stats::list_partitions_field());
     }
+    if with_key {
+        fields.push(opt(519, "key_metadata", "bytes"));
+    }
     record("manifest_file", fields)
 }
 // Read the OCF header ourselves so we can validate Iceberg IDs before
-// converting records to name-keyed JSON and enforce exact block boundaries.
+// decoding records and enforce exact block boundaries.
 struct Container<'a> {
     metadata: BTreeMap<&'a str, &'a [u8]>,
     marker: &'a [u8],
@@ -212,6 +216,7 @@ fn sized<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
 
 const MAX_HEADER_META_ENTRIES: usize = 4096;
 const MAX_TOTAL_HEADER_META_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BLOCK_BYTES: usize = 64 << 20;
 const MAX_RECORDS_PER_BLOCK: usize = 16 * 1024 * 1024;
 
 impl<'a> Container<'a> {
@@ -268,6 +273,9 @@ impl<'a> Container<'a> {
     }
 
     fn decode_blocks(&self, schema: &Schema) -> Result<Vec<Datum>> {
+        // Avro's allocation budget is process-wide and first-use wins. Also
+        // check the result if another reader initialized a larger budget.
+        apache_avro::util::max_allocation_bytes(MAX_BLOCK_BYTES);
         let decoder = apache_avro::reader::datum::GenericDatumReader::builder(schema).build()?;
         let codec = match self.metadata.get("avro.codec") {
             None => apache_avro::Codec::Null,
@@ -286,9 +294,15 @@ impl<'a> Container<'a> {
                 "invalid Avro block"
             );
             ensure!(take(&mut input, 16)? == self.marker, "bad Avro sync marker");
-            let mut data = payload.to_vec();
-            codec.decompress(&mut data)?;
-            let mut remaining = data.as_slice();
+            let mut data;
+            let mut remaining = if matches!(codec, apache_avro::Codec::Null) {
+                payload
+            } else {
+                data = payload.to_vec();
+                codec.decompress(&mut data)?;
+                ensure!(data.len() <= MAX_BLOCK_BYTES, "Avro block exceeds 64 MiB");
+                &data[..]
+            };
             for _ in 0..count {
                 records.push(decoder.read_value(&mut remaining)?);
             }
@@ -305,16 +319,6 @@ impl<'a> Container<'a> {
         resolve_fixed_refs(&schema, &mut actual, resolved.get_names())?;
         validate_record(&actual, &expected, &mut BTreeSet::new())?;
         self.decode_blocks(&schema)
-    }
-
-    fn records_raw(&self) -> Result<(Value, Vec<Datum>)> {
-        let raw = self.header("avro.schema")?;
-        let schema = Schema::parse_str(raw)?;
-        let mut actual: Value = serde_json::from_str(raw)?;
-        let resolved = ResolvedSchema::new(&schema)?;
-        resolve_fixed_refs(&schema, &mut actual, resolved.get_names())?;
-        let records = self.decode_blocks(&schema)?;
-        Ok((actual, records))
     }
 }
 
@@ -590,6 +594,8 @@ pub struct ManifestFile {
     pub first_row_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partitions: Option<Vec<PartitionFieldSummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_metadata: Option<Vec<u8>>,
 }
 
 fn validate_manifest_descriptor(snap: &Snapshot, m: &ManifestFile, v3: bool) -> Result<()> {
@@ -611,14 +617,116 @@ fn validate_manifest_descriptor(snap: &Snapshot, m: &ManifestFile, v3: bool) -> 
     Ok(())
 }
 
+// Schema validation has already checked field names, IDs and types.
+// Consume fields in any writer order without allocating a lookup map.
+struct Record(Vec<(String, Datum)>);
+
+impl Record {
+    fn new(value: Datum) -> Result<Self> {
+        let Datum::Record(fields) = value else {
+            anyhow::bail!("expected Avro record")
+        };
+        Ok(Self(fields))
+    }
+
+    fn take(&mut self, name: &str) -> Datum {
+        let Some(i) = self.0.iter().position(|(k, _)| k == name) else {
+            return Datum::Null;
+        };
+        match self.0.swap_remove(i).1 {
+            Datum::Union(_, inner) => *inner,
+            value => value,
+        }
+    }
+
+    fn optional<T: TryFrom<i64>>(&mut self, name: &str) -> Result<Option<T>> {
+        let n = match self.take(name) {
+            Datum::Null => return Ok(None),
+            Datum::Long(n) => n,
+            Datum::Int(n) => i64::from(n),
+            _ => anyhow::bail!("invalid Iceberg {name}"),
+        };
+        Ok(Some(
+            T::try_from(n)
+                .ok()
+                .with_context(|| format!("invalid Iceberg {name}"))?,
+        ))
+    }
+
+    fn number<T: TryFrom<i64>>(&mut self, name: &str) -> Result<T> {
+        self.optional(name)?
+            .with_context(|| format!("missing Iceberg {name}"))
+    }
+
+    fn string(&mut self, name: &str) -> Result<String> {
+        let Datum::String(s) = self.take(name) else {
+            anyhow::bail!("invalid Iceberg {name}")
+        };
+        Ok(s)
+    }
+}
+
 pub fn decode_list(snap: &Snapshot, bytes: &[u8]) -> Result<Vec<ManifestFile>> {
+    let list = Container::open(bytes)?;
+    let v3 = check_list_header(snap, bytes, &list)?;
+    let mut paths = BTreeSet::new();
+    list.records(list_schema(v3, false, false))?
+        .into_iter()
+        .map(|mut v| {
+            let partitions = stats::read_partition_summaries(&mut v)?;
+            let mut r = Record::new(v)?;
+            let m = ManifestFile {
+                manifest_path: r.string("manifest_path")?,
+                manifest_length: r.number("manifest_length")?,
+                partition_spec_id: r.number("partition_spec_id")?,
+                content: r.number("content")?,
+                sequence_number: r.number("sequence_number")?,
+                min_sequence_number: r.number("min_sequence_number")?,
+                added_snapshot_id: r.number("added_snapshot_id")?,
+                added_files_count: r.number("added_files_count")?,
+                existing_files_count: r.number("existing_files_count")?,
+                deleted_files_count: r.number("deleted_files_count")?,
+                added_rows_count: r.number("added_rows_count")?,
+                existing_rows_count: r.number("existing_rows_count")?,
+                deleted_rows_count: r.number("deleted_rows_count")?,
+                first_row_id: r.optional("first_row_id")?,
+                partitions,
+                key_metadata: match r.take("key_metadata") {
+                    Datum::Null => None,
+                    Datum::Bytes(bytes) => Some(bytes),
+                    _ => anyhow::bail!("invalid key metadata"),
+                },
+            };
+            ensure!(
+                paths.insert(object_key(&m.manifest_path)?),
+                "invalid manifest descriptor"
+            );
+            validate_manifest_descriptor(snap, &m, v3)?;
+            Ok(m)
+        })
+        .collect()
+}
+
+/// Recheck snapshot-specific constraints on a shared, already decoded list.
+pub fn validate_shared_list(
+    snap: &Snapshot,
+    bytes: &[u8],
+    manifests: &[ManifestFile],
+) -> Result<()> {
+    let v3 = check_list_header(snap, bytes, &Container::open(bytes)?)?;
+    for m in manifests {
+        validate_manifest_descriptor(snap, m, v3)?;
+    }
+    Ok(())
+}
+
+fn check_list_header(snap: &Snapshot, bytes: &[u8], list: &Container<'_>) -> Result<bool> {
     if let Some(check) = snap.summary.get("gooseflow.manifest-crc32") {
         ensure!(
             check == &crc32fast::hash(bytes).to_string(),
             "list checksum mismatch"
         );
     }
-    let list = Container::open(bytes)?;
     let v3 = snap.allocation()?.is_some();
     for (key, value) in [
         ("snapshot-id", snap.snapshot_id.to_string()),
@@ -634,21 +742,7 @@ pub fn decode_list(snap: &Snapshot, bytes: &[u8]) -> Result<Vec<ManifestFile>> {
         }
     }
 
-    let mut paths = BTreeSet::new();
-    list.records(list_schema(v3, false))?
-        .into_iter()
-        .map(|mut v| {
-            let partitions = stats::read_partition_summaries(&mut v)?;
-            let mut m: ManifestFile = serde_json::from_value(Value::try_from(v)?)?;
-            m.partitions = partitions;
-            ensure!(
-                paths.insert(object_key(&m.manifest_path)?),
-                "invalid manifest descriptor"
-            );
-            validate_manifest_descriptor(snap, &m, v3)?;
-            Ok(m)
-        })
-        .collect()
+    Ok(v3)
 }
 
 #[derive(Default)]
@@ -733,7 +827,35 @@ pub struct AllocationHistory {
     max_schema_by_sequence: BTreeMap<u64, i32>,
 }
 
+/// Check whether existing branch heads still have the same reader.
+pub fn retains_branch_heads(prior: &Table, next: &Table) -> bool {
+    let old = prior.branch_heads();
+    next.branch_heads()
+        .iter()
+        .all(|id| old.contains(id) || !prior.snapshots.contains_key(id))
+}
+
 impl AllocationHistory {
+    /// Seed schema evidence when immutable prior data is skipped.
+    pub fn seed_writers(&mut self, prior: &Table) {
+        let max = prior
+            .snapshots()
+            .values()
+            .filter_map(|s| s.schema_id)
+            .max()
+            .or_else(|| {
+                (!prior.snapshots().is_empty()
+                    && prior.json()["schemas"]
+                        .as_array()
+                        .is_some_and(|schemas| schemas.len() == 1))
+                .then_some(prior.schema_id())
+            });
+        if let Some(id) = max {
+            self.max_schema_by_sequence
+                .insert(prior.json()["last-sequence-number"].as_u64().unwrap(), id);
+        }
+    }
+
     /// Validate a standalone history in sequence order.
     pub fn observe(
         &mut self,
@@ -929,14 +1051,153 @@ pub fn decode_manifest_one(
     m: &ManifestFile,
     bytes: &[u8],
 ) -> Result<DecodedManifest> {
+    let body = ManifestBody::parse(table, m, bytes)?;
+    validate_body(table, snap, m, body)
+}
+
+// The immutable records are independent of the list that supplies sequence
+// numbers and row allocations. Retention can reuse them across branches.
+#[derive(Clone)]
+struct ManifestBody {
+    spec_id: i32,
+    kind: u64,
+    manifest_v3: bool,
+    writer_id: i32,
+    records: Vec<FileRecord>,
+}
+
+#[derive(Clone)]
+struct FileRecord {
+    status: usize,
+    snapshot: Option<i64>,
+    sequence: Option<u64>,
+    file_sequence: Option<u64>,
+    file: Entry,
+}
+
+impl ManifestBody {
+    fn parse(table: &Table, m: &ManifestFile, bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() as u64 == m.manifest_length,
+            "incorrect manifest length"
+        );
+        let spec = partition_spec(table, m.partition_spec_id)?;
+        let kind = m.content;
+        let manifest = Container::open(bytes)?;
+        let (manifest_v3, writer_schema) = manifest_header(table, &manifest, kind, spec)?;
+        let writer_id = writer_schema["schema-id"].as_i64().unwrap() as i32;
+        let partition = PartitionField::resolve(table, writer_schema, spec)?;
+        let schema = entry_schema(
+            manifest_v3,
+            partition.iter().map(|f| f.schema.clone()).collect(),
+            false,
+        );
+        let mut records = Vec::new();
+        for mut datum in manifest.records(schema)? {
+            let values = partition::read(&mut datum, &partition)?;
+            let entry_stats = stats::read_entry_stats(&mut datum)?;
+            let mut e = Record::new(datum)?;
+            let status: usize = e.number("status")?;
+            ensure!(status <= 2, "invalid entry status");
+            let mut d = Record::new(e.take("data_file"))?;
+            let count = d.number("record_count")?;
+            let content: u64 = d.number("content")?;
+            let mut file = Entry {
+                count,
+                content,
+                spec_id: m.partition_spec_id,
+                partition: values,
+                stats: entry_stats,
+                ..Entry::default()
+            };
+            if status != 2 {
+                let path = d.string("file_path")?;
+                ensure!(!path.is_empty(), "missing file path");
+                let offset: Option<u64> = d.optional("content_offset")?;
+                let length: Option<u64> = d.optional("content_size_in_bytes")?;
+                let reference: Option<String> = match d.take("referenced_data_file") {
+                    Datum::Null => None,
+                    Datum::String(path) => Some(path),
+                    _ => anyhow::bail!("invalid delete reference"),
+                };
+                ensure!(
+                    reference
+                        .as_ref()
+                        .is_none_or(|r| content == 1 && !r.is_empty()),
+                    "unexpected delete reference"
+                );
+                let mut raw_format = d.string("file_format")?;
+                raw_format.make_ascii_uppercase();
+                let size: u64 = d.number("file_size_in_bytes")?;
+                let first_row: Option<u64> = d.optional("first_row_id")?;
+                ensure!(
+                    first_row.is_none() || content == 0,
+                    "row ID on a delete file"
+                );
+                let equality_ids = match (content, d.take("equality_ids")) {
+                    (2, Datum::Array(items)) => {
+                        let ids = items
+                            .into_iter()
+                            .map(|v| match v {
+                                Datum::Int(id) => Ok(id),
+                                _ => anyhow::bail!("invalid equality ID"),
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        crate::deletes::equality_fields(table, &ids)?;
+                        ids
+                    }
+                    (0 | 1, Datum::Null) => Vec::new(),
+                    _ => anyhow::bail!("unexpected equality IDs"),
+                };
+
+                file.path = path;
+                file.size = size;
+                file.offset = offset;
+                file.length = length;
+                file.reference = reference;
+                file.file_format = Some(raw_format);
+                file.first_row = first_row;
+                file.equality_ids = equality_ids;
+            }
+            records.push(FileRecord {
+                status,
+                file,
+                snapshot: e.optional("snapshot_id")?,
+                sequence: e.optional("sequence_number")?,
+                file_sequence: e.optional("file_sequence_number")?,
+            });
+        }
+        Ok(Self {
+            spec_id: m.partition_spec_id,
+            kind,
+            manifest_v3,
+            writer_id,
+            records,
+        })
+    }
+}
+
+fn validate_body(
+    table: &Table,
+    snap: &Snapshot,
+    m: &ManifestFile,
+    body: ManifestBody,
+) -> Result<DecodedManifest> {
+    let ManifestBody {
+        spec_id,
+        kind,
+        manifest_v3,
+        writer_id,
+        records,
+    } = body;
+    ensure!(
+        spec_id == m.partition_spec_id && kind == m.content,
+        "manifest header mismatch"
+    );
     let allocation = snap.allocation()?;
     let v3 = allocation.is_some();
     ensure!(!v3 || table.format() == 3, "unexpected row IDs");
     validate_manifest_descriptor(snap, m, v3)?;
-    ensure!(
-        bytes.len() as u64 == m.manifest_length,
-        "incorrect manifest length"
-    );
     let spec = partition_spec(table, m.partition_spec_id)?;
     ensure!(
         m.partitions
@@ -947,7 +1208,6 @@ pub fn decode_manifest_one(
     let seq = m.sequence_number;
     let min_seq = m.min_sequence_number;
     let added = m.added_snapshot_id;
-    let kind = m.content;
     ensure!(
         table
             .snapshots
@@ -955,9 +1215,6 @@ pub fn decode_manifest_one(
             .is_none_or(|s| s.sequence_number == seq),
         "invalid manifest snapshot"
     );
-    let manifest = Container::open(bytes)?;
-    let (manifest_v3, writer_schema) = manifest_header(table, &manifest, kind, spec)?;
-    let writer_id = writer_schema["schema-id"].as_i64().unwrap() as i32;
     // A rewrite uses its creating snapshot's schema even when every
     // file is EXISTING and retains its original writer.
     if kind == 0 && added == snap.snapshot_id {
@@ -991,50 +1248,40 @@ pub fn decode_manifest_one(
     let mut last_assigned_end = None;
     let mut files = [0u64; 3];
     let mut rows = [0u64; 3];
-    let partition = PartitionField::resolve(table, writer_schema, spec)?;
-    let schema = entry_schema(
-        manifest_v3,
-        partition.iter().map(|f| f.schema.clone()).collect(),
-        false,
-    );
-    for mut datum in manifest.records(schema)? {
-        let values = partition::read(&mut datum, &partition)?;
-        let entry_stats = stats::read_entry_stats(&mut datum)?;
-        let e = Value::try_from(datum)?;
-        let status = usize::try_from(number(&e, "status")?)?;
-        ensure!(status <= 2, "invalid entry status");
-        let d = &e["data_file"];
-        let count = number(d, "record_count")?;
+    for record in records {
+        let FileRecord {
+            status,
+            snapshot,
+            sequence,
+            file_sequence,
+            mut file,
+        } = record;
+        let Entry {
+            count,
+            content,
+            size,
+            offset,
+            length,
+            mut first_row,
+            ..
+        } = file;
         files[status] += 1;
         rows[status] = rows[status]
             .checked_add(count)
             .context("row count overflow")?;
-        let content = number(d, "content")?;
         ensure!(
             content <= 2 && kind == content.min(1),
             "invalid entry content"
         );
-        let inherit = |name: &str| -> Result<u64> {
-            if status == 1 && e[name].is_null() {
-                Ok(seq)
-            } else {
-                number(&e, name)
-            }
-        };
-        let sequence = inherit("sequence_number")?;
-        let file_sequence = inherit("file_sequence_number")?;
+        let inherit = (status == 1).then_some(seq);
+        let sequence = sequence.or(inherit).context("invalid sequence")?;
+        let file_sequence = file_sequence.or(inherit).context("invalid sequence")?;
         ensure!(
             sequence <= file_sequence && file_sequence <= seq,
             "invalid sequence"
         );
         // Snapshot inheritance is independent of the sequence rules.
-        let snapshot = if e["snapshot_id"].is_null() {
-            added
-        } else {
-            e["snapshot_id"]
-                .as_i64()
-                .context("invalid entry snapshot")?
-        };
+        let snapshot = snapshot.unwrap_or(added);
         ensure!(
             snapshot > 0
                 && (status == 0 || snapshot == added)
@@ -1046,18 +1293,9 @@ pub fn decode_manifest_one(
             continue;
         }
         live_min = live_min.min(sequence);
-        let path = string(d, "file_path")?.to_owned();
-        ensure!(!path.is_empty(), "missing file path");
-        let offset: Option<u64> = serde_json::from_value(d["content_offset"].clone())?;
-        let length: Option<u64> = serde_json::from_value(d["content_size_in_bytes"].clone())?;
-        let reference: Option<String> = serde_json::from_value(d["referenced_data_file"].clone())?;
-        ensure!(
-            reference
-                .as_ref()
-                .is_none_or(|r| content == 1 && !r.is_empty()),
-            "unexpected delete reference"
-        );
-        let raw_format = string(d, "file_format")?.to_ascii_uppercase();
+        let path = &file.path;
+        let reference = &file.reference;
+        let raw_format = file.file_format.take().context("missing file format")?;
         let entry_file_format = match raw_format.as_str() {
             "PARQUET" => {
                 ensure!(
@@ -1101,9 +1339,7 @@ pub fn decode_manifest_one(
                         && offset
                             .unwrap()
                             .checked_add(length.unwrap())
-                            .is_some_and(|end| {
-                                end <= d["file_size_in_bytes"].as_u64().unwrap_or(0)
-                            })
+                            .is_some_and(|end| { end <= size })
                         && reference.as_ref().is_some_and(|p| !p.is_empty()),
                     "invalid DV descriptor"
                 );
@@ -1111,14 +1347,13 @@ pub fn decode_manifest_one(
             }
             _ => anyhow::bail!("unsupported file format"),
         };
-        if let (Some(_), Some(target)) = (offset, &reference) {
+        if let (Some(_), Some(target)) = (offset, reference) {
             ensure!(
                 dv_targets.insert(object_key(target)?),
                 "duplicate deletion vector; merge positions into one replacement"
             );
         }
-        let key = object_key(&path)?;
-        let size = number(d, "file_size_in_bytes")?;
+        let key = object_key(path)?;
         ensure!(
             size > 0
                 && formats
@@ -1130,19 +1365,6 @@ pub fn decode_manifest_one(
             added_data.insert(key.clone(), writer_id);
         }
         ensure!(paths.insert((key, offset)), "duplicate live file");
-        let mut first_row: Option<u64> = serde_json::from_value(d["first_row_id"].clone())?;
-        ensure!(
-            first_row.is_none() || content == 0,
-            "row ID on a delete file"
-        );
-        ensure!(
-            content == 2 || d["equality_ids"].is_null(),
-            "unexpected equality IDs"
-        );
-        if content == 2 {
-            let ids: Vec<i32> = serde_json::from_value(d["equality_ids"].clone())?;
-            crate::deletes::equality_fields(table, &ids)?;
-        }
         let needs_inheritance = content == 0 && first_row.is_none();
         if needs_inheritance && let Some(next) = alloc {
             first_row = Some(next);
@@ -1169,29 +1391,13 @@ pub fn decode_manifest_one(
                 ranges.push((first, end));
             }
         }
-        entries.push(Entry {
-            spec_id: m.partition_spec_id,
-            partition: values,
-            path,
-            count,
-            size,
-            snapshot,
-            sequence,
-            file_sequence,
-            first_row,
-            pre_upgrade: table.format() == 3 && !v3,
-            content,
-            reference,
-            offset,
-            length,
-            equality_ids: if content == 2 {
-                serde_json::from_value(d["equality_ids"].clone())?
-            } else {
-                vec![]
-            },
-            stats: entry_stats,
-            file_format: entry_file_format,
-        });
+        file.snapshot = snapshot;
+        file.sequence = sequence;
+        file.file_sequence = file_sequence;
+        file.first_row = first_row;
+        file.pre_upgrade = table.format() == 3 && !v3;
+        file.file_format = entry_file_format;
+        entries.push(file);
     }
     ensure!(min_seq == live_min, "incorrect minimum manifest sequence");
     ensure!(
@@ -1233,6 +1439,68 @@ pub fn decode_with_writers(
     list: &[u8],
     objects: &BTreeMap<String, Vec<u8>>,
 ) -> Result<DecodedSnapshot> {
+    decode_predecoded(table, snap, &decode_list(snap, list)?, |path| {
+        Ok(objects.get(path).context("missing manifest")?.as_slice())
+    })
+}
+
+/// Validate descriptors already read by [`decode_list`] and their manifest bodies.
+pub fn decode_predecoded<'a>(
+    table: &Table,
+    snap: &Snapshot,
+    list: &[ManifestFile],
+    mut get: impl FnMut(&str) -> Result<&'a [u8]>,
+) -> Result<DecodedSnapshot> {
+    assemble(table, snap, list, |m| {
+        let bytes = get(&m.manifest_path)?;
+        Ok((bytes, decode_manifest_one(table, snap, m, bytes)?))
+    })
+}
+
+/// Reuse parsed Avro objects during one read-only traversal of a table.
+/// Reapply descriptor, inheritance and cross-manifest checks in each snapshot.
+pub struct ManifestCache<'a> {
+    table: &'a Table,
+    bodies: BTreeMap<&'a str, (&'a [u8], ManifestBody)>,
+}
+
+impl<'a> ManifestCache<'a> {
+    pub fn new(table: &'a Table) -> Self {
+        Self {
+            table,
+            bodies: BTreeMap::new(),
+        }
+    }
+
+    pub fn decode(
+        &mut self,
+        snap: &Snapshot,
+        list: &[ManifestFile],
+        mut get: impl FnMut(&str) -> Result<(&'a str, &'a [u8])>,
+    ) -> Result<DecodedSnapshot> {
+        assemble(self.table, snap, list, |m| {
+            let (key, bytes) = get(&m.manifest_path)?;
+            let (bytes, body) = match self.bodies.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((bytes, ManifestBody::parse(self.table, m, bytes)?))
+                }
+            };
+            ensure!(
+                bytes.len() as u64 == m.manifest_length,
+                "incorrect manifest length"
+            );
+            Ok((*bytes, validate_body(self.table, snap, m, body.clone())?))
+        })
+    }
+}
+
+fn assemble<'a>(
+    table: &Table,
+    snap: &Snapshot,
+    list: &[ManifestFile],
+    mut read: impl FnMut(&ManifestFile) -> Result<(&'a [u8], DecodedManifest)>,
+) -> Result<DecodedSnapshot> {
     let mut entries = Vec::new();
     let mut added_data = BTreeMap::new();
     let mut paths = BTreeSet::new();
@@ -1244,10 +1512,11 @@ pub fn decode_with_writers(
     let v3 = allocation.is_some();
     let mut cursor = allocation.as_ref().map_or(0, |range| range.start);
     ensure!(!v3 || table.format() == 3, "unexpected row IDs");
-    for m in decode_list(snap, list)? {
-        let manifest = objects.get(&m.manifest_path).context("missing manifest")?;
-        digest.update(manifest);
-        let decoded = decode_manifest_one(table, snap, &m, manifest)?;
+    for m in list {
+        let (manifest, decoded) = read(m)?;
+        if snap.summary.contains_key("gooseflow.manifests-crc32") {
+            digest.update(manifest);
+        }
         // Only the creating snapshot orders a new manifest here.
         // For retained v2 manifests, order the actual inherited ranges
         // below. Explicit existing IDs need no reservation, even when
@@ -1321,6 +1590,8 @@ pub fn encode_manifest(
     let v3 = table.format() == 3;
     let version = table.format().to_string();
     let with_stats = live.iter().chain(removed).any(|e| !e.stats.is_empty());
+    let mut blocks = Avro::default();
+    let mut block_count = 0;
     let mut body = Avro::default();
     let mut files = [0; 3];
     let mut rows = [0u64; 3];
@@ -1436,11 +1707,17 @@ pub fn encode_manifest(
         if with_stats {
             stats::write_entry_stats(&mut body, &entry.stats)?;
         }
+        block_count += 1;
+        if block_count == 4096 || body.0.len() >= 8 << 20 {
+            blocks.append_deflate(&mut body, block_count, marker)?;
+            block_count = 0;
+        }
     }
-    ensure!(body.0.len() <= 16 << 20, "manifest block exceeds 16 MiB");
-    let data = body.file(
+    blocks.append_deflate(&mut body, block_count, marker)?;
+    let mut data = Avro::default().file(
         entry_schema(v3, partition::writer_schema(partition), with_stats),
         &[
+            ("avro.codec", "deflate".into()),
             ("schema", table.schema().to_string()),
             ("schema-id", table.schema_id().to_string()),
             ("partition-spec", spec["fields"].to_string()),
@@ -1448,9 +1725,11 @@ pub fn encode_manifest(
             ("format-version", version.clone()),
             ("content", kind.into()),
         ],
-        files.iter().sum(),
+        0,
         marker,
     );
+
+    data.extend(blocks.0);
 
     Ok((
         ManifestFile {
@@ -1469,6 +1748,7 @@ pub fn encode_manifest(
             deleted_rows_count: rows[2],
             first_row_id: None,
             partitions: None,
+            key_metadata: None,
         },
         data,
     ))
@@ -1515,11 +1795,25 @@ pub fn encode_list(
     let v3 = snapshot.allocation()?.is_some();
     let with_partitions = manifests.iter().any(|m| m.partitions.is_some());
     let version = if v3 { "3" } else { "2" }.to_owned();
+    let with_key = manifests.iter().any(|m| m.key_metadata.is_some());
+    let mut paths = BTreeSet::new();
     let n = manifests.len() as u64;
     for m in manifests {
+        validate_manifest_descriptor(snapshot, m, v3)?;
         ensure!(
-            m.first_row_id.is_some() == (m.content == 0 && v3),
-            "invalid manifest first row ID"
+            paths.insert(object_key(&m.manifest_path)?),
+            "duplicate manifest"
+        );
+        ensure!(
+            [
+                m.added_files_count,
+                m.existing_files_count,
+                m.deleted_files_count
+            ]
+            .into_iter()
+            .all(|n| i32::try_from(n).is_ok())
+                && m.first_row_id.is_none_or(|id| i64::try_from(id).is_ok()),
+            "manifest counter overflow"
         );
         list.string(&m.manifest_path);
         for x in [
@@ -1536,6 +1830,7 @@ pub fn encode_list(
             m.existing_rows_count,
             m.deleted_rows_count,
         ] {
+            i64::try_from(x)?;
             list.long(x)
         }
         if v3 {
@@ -1544,9 +1839,16 @@ pub fn encode_list(
         if with_partitions {
             stats::write_partition_summaries(&mut list, m.partitions.as_deref());
         }
+        if with_key {
+            list.long(m.key_metadata.is_some() as u64);
+            if let Some(key) = &m.key_metadata {
+                list.bytes(key);
+            }
+        }
     }
+    ensure!(list.0.len() <= 16 << 20, "invalid Avro block");
     let bytes = list.file(
-        list_schema(v3, with_partitions),
+        list_schema(v3, with_partitions, with_key),
         &[
             ("snapshot-id", snapshot.snapshot_id.to_string()),
             (
@@ -1559,6 +1861,11 @@ pub fn encode_list(
         n,
         marker,
     );
-    decode_list(snapshot, &bytes)?;
+    if let Some(check) = snapshot.summary.get("gooseflow.manifest-crc32") {
+        ensure!(
+            check == &crc32fast::hash(&bytes).to_string(),
+            "list checksum mismatch"
+        );
+    }
     Ok(bytes)
 }

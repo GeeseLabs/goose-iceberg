@@ -525,6 +525,12 @@ impl ObjectIO for RestCatalog {
     fn get(&self, path: &str) -> Result<Vec<u8>> {
         self.io.get(path)
     }
+    fn get_many(&self, paths: &[&str]) -> Result<Vec<Vec<u8>>> {
+        self.io.get_many(paths)
+    }
+    fn object_key(&self, path: &str) -> Result<String> {
+        self.io.object_key(path)
+    }
     fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
         self.io.put(path, bytes)
     }
@@ -538,6 +544,11 @@ impl Catalog for RestCatalog {
     }
     fn same_location(&self, other: &str) -> Result<bool> {
         Ok(self.location == other.trim_end_matches('/'))
+    }
+    fn revalidate_before_commit(&self) -> bool {
+        // Refresh the build version before validation. CAS then reads the
+        // server's base for the REST requirements and updates.
+        true
     }
     fn load(&self) -> Result<Option<(String, Vec<u8>)>> {
         let req = self
@@ -682,15 +693,26 @@ fn changes(
         ("partition-specs", "spec-id", "add-spec", "spec"),
         ("sort-orders", "order-id", "add-sort-order", "sort-order"),
     ] {
+        let mut prior_by_id: BTreeMap<i64, &Value> = items(old, collection)
+            .map(|v| {
+                let key = v[id]
+                    .as_i64()
+                    .with_context(|| format!("missing integer {id} in {collection}"))?;
+                Ok((key, v))
+            })
+            .collect::<Result<_>>()?;
         for item in items(n, collection) {
-            if let Some(prior) = items(old, collection).find(|v| v[id] == item[id]) {
+            let key = item[id]
+                .as_i64()
+                .with_context(|| format!("missing integer {id} in {collection}"))?;
+            if let Some(prior) = prior_by_id.remove(&key) {
                 ensure!(item == prior, "changed immutable {id}");
             } else {
                 updates.push(json!({"action":action,(field):item}));
             }
         }
         ensure!(
-            items(old, collection).all(|v| items(n, collection).any(|i| i[id] == v[id])),
+            prior_by_id.is_empty(),
             "unsupported removal from {collection}"
         );
     }

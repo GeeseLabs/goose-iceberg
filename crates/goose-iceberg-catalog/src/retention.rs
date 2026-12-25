@@ -22,9 +22,11 @@ use anyhow::Result;
 use anyhow::ensure;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::location::object_key;
+use goose_iceberg_spec::manifest::ManifestCache;
 
+use crate::Lists;
 use crate::ObjectIO;
-use crate::load_snapshot;
+use crate::fetch;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RetentionPolicy {
@@ -179,17 +181,38 @@ impl RetentionPolicy {
         }
         // Even an expiring snapshot must be readable. Never turn a partial
         // traversal into a candidate set. The shared decoder excludes DELETED entries.
+        let mut lists = Lists::default();
+        lists.load(io, table.snapshots().values())?;
+        let objects = fetch(
+            io,
+            table
+                .snapshots()
+                .values()
+                .flat_map(|s| lists.get(s))
+                .map(|m| m.manifest_path.as_str()),
+        )?;
+        let mut cache = ManifestCache::new(table);
         for s in table.snapshots().values() {
-            let (manifests, decoded) = load_snapshot(io, table, s)?;
-            if retained.contains(&s.snapshot_id) {
+            let manifests = lists.get(s);
+            let decoded = cache.decode(s, manifests, |path| {
+                let (key, bytes) = objects
+                    .get_key_value(&io.object_key(path)?)
+                    .context("missing manifest")?;
+                Ok((key, bytes))
+            })?;
+            let keep = retained.contains(&s.snapshot_id);
+            if keep {
                 mark(&s.manifest_list)?;
                 for m in manifests {
                     mark(&m.manifest_path)?;
                 }
-                for file in decoded.entries {
-                    mark(&file.path)?;
-                    if let Some(target) = file.reference {
-                        mark(&target)?;
+            }
+            for file in decoded.entries {
+                for path in std::iter::once(&file.path).chain(file.reference.as_ref()) {
+                    if keep {
+                        mark(path)?;
+                    } else {
+                        io.validate_object_path(path)?;
                     }
                 }
             }
