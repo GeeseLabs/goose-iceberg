@@ -986,23 +986,26 @@ pub fn retains_branch_heads(prior: &Table, next: &Table) -> bool {
 }
 
 impl AllocationHistory {
-    /// Seed schema evidence when immutable prior data is skipped.
+    /// Seed the exact monotonic schema-usage staircase from immutable prior snapshot metadata
+    /// when historical snapshot manifests are skipped (zero I/O).
     pub fn seed_writers(&mut self, prior: &Table) {
-        let max = prior
-            .snapshots()
-            .values()
-            .filter_map(|s| s.schema_id)
-            .max()
-            .or_else(|| {
-                (!prior.snapshots().is_empty()
-                    && prior.json()["schemas"]
-                        .as_array()
-                        .is_some_and(|schemas| schemas.len() == 1))
-                .then_some(prior.schema_id())
-            });
-        if let Some(id) = max {
-            self.max_schema_by_sequence
-                .insert(prior.json()["last-sequence-number"].as_u64().unwrap(), id);
+        let mut ordered: Vec<_> = prior.snapshots().values().collect();
+        ordered.sort_unstable_by_key(|s| s.sequence_number);
+        let single_schema = prior.json()["schemas"]
+            .as_array()
+            .is_some_and(|schemas| schemas.len() == 1);
+        for s in ordered {
+            let id = s
+                .schema_id
+                .or_else(|| single_schema.then_some(prior.schema_id()));
+            if let Some(id) = id
+                && self
+                    .max_schema_by_sequence
+                    .last_key_value()
+                    .is_none_or(|(_, &last)| id > last)
+            {
+                self.max_schema_by_sequence.insert(s.sequence_number, id);
+            }
         }
     }
 
@@ -1135,7 +1138,8 @@ impl AllocationHistory {
             .filter(|p| p.schema_id() == next.schema_id())
             .map(Table::branch_heads)
             .unwrap_or_default();
-        // For a given writer the latest data sequence has the strictest
+        // For a given writer the latest file sequence (when the file was physically
+        // written, unforgeable via backdated data sequence numbers) has the strictest
         // default check. Keep proposed additions distinct from prior files.
         let mut writers = BTreeMap::new();
         for data in self.files.values() {
@@ -1145,7 +1149,7 @@ impl AllocationHistory {
                     && (data.writer.is_some() || !unchanged_heads.iter().any(live))
             {
                 let latest = writers.entry((data.writer, data.newly_added)).or_insert(0);
-                *latest = (*latest).max(data.origin.sequence);
+                *latest = (*latest).max(data.origin.file_sequence);
             }
         }
         for ((writer, newly_added), sequence) in writers {
@@ -1947,13 +1951,15 @@ pub fn encode_list(
     manifests: &[ManifestFile],
     marker: [u8; 16],
 ) -> Result<Vec<u8>> {
+    let mut blocks = Avro::default();
+    let mut block_count = 0u64;
     let mut list = Avro::default();
+    let mut rec = Avro::default();
     let v3 = snapshot.allocation()?.is_some();
     let with_partitions = manifests.iter().any(|m| m.partitions.is_some());
     let version = if v3 { "3" } else { "2" }.to_owned();
     let with_key = manifests.iter().any(|m| m.key_metadata.is_some());
     let mut paths = BTreeSet::new();
-    let n = manifests.len() as u64;
     for m in manifests {
         validate_manifest_descriptor(snapshot, m, v3)?;
         ensure!(
@@ -1971,7 +1977,8 @@ pub fn encode_list(
                 && m.first_row_id.is_none_or(|id| i64::try_from(id).is_ok()),
             "manifest counter overflow"
         );
-        list.string(&m.manifest_path);
+        rec.0.clear();
+        rec.string(&m.manifest_path);
         for x in [
             m.manifest_length,
             m.partition_spec_id as u64,
@@ -1987,25 +1994,36 @@ pub fn encode_list(
             m.deleted_rows_count,
         ] {
             i64::try_from(x)?;
-            list.long(x)
+            rec.long(x)
         }
         if v3 {
-            list.optional(m.first_row_id)
+            rec.optional(m.first_row_id)
         }
         if with_partitions {
-            stats::write_partition_summaries(&mut list, m.partitions.as_deref());
+            stats::write_partition_summaries(&mut rec, m.partitions.as_deref());
         }
         if with_key {
-            list.long(m.key_metadata.is_some() as u64);
+            rec.long(m.key_metadata.is_some() as u64);
             if let Some(key) = &m.key_metadata {
-                list.bytes(key);
+                rec.bytes(key);
             }
         }
+        if block_count > 0 && list.0.len().saturating_add(rec.0.len()) >= 8 << 20 {
+            blocks.append_deflate(&mut list, block_count, marker)?;
+            block_count = 0;
+        }
+        list.0.extend_from_slice(&rec.0);
+        block_count += 1;
+        if block_count == 4096 || list.0.len() >= 8 << 20 {
+            blocks.append_deflate(&mut list, block_count, marker)?;
+            block_count = 0;
+        }
     }
-    ensure!(list.0.len() <= 16 << 20, "invalid Avro block");
-    let bytes = list.file(
+    blocks.append_deflate(&mut list, block_count, marker)?;
+    let mut bytes = Avro::default().file(
         list_schema(v3, with_partitions, with_key),
         &[
+            ("avro.codec", "deflate".into()),
             ("snapshot-id", snapshot.snapshot_id.to_string()),
             (
                 "parent-snapshot-id",
@@ -2014,9 +2032,10 @@ pub fn encode_list(
             ("sequence-number", snapshot.sequence_number.to_string()),
             ("format-version", version),
         ],
-        n,
+        0,
         marker,
     );
+    bytes.extend(blocks.0);
     if let Some(check) = snapshot.summary.get("gooseflow.manifest-crc32") {
         ensure!(
             check == &crc32fast::hash(&bytes).to_string(),

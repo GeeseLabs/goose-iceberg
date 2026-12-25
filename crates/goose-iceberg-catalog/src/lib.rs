@@ -444,45 +444,6 @@ impl PositionHistory {
     }
 }
 
-fn no_field_drops(table: &TableMetadata) -> bool {
-    use serde_json::Value;
-    fn collect(value: &Value, ids: &mut BTreeSet<i64>) {
-        match value {
-            Value::Object(fields) => {
-                for (key, field) in fields {
-                    if matches!(key.as_str(), "id" | "element-id" | "key-id" | "value-id")
-                        && let Some(id) = field.as_i64()
-                    {
-                        ids.insert(id);
-                    }
-                    if matches!(
-                        key.as_str(),
-                        "fields" | "type" | "element" | "key" | "value"
-                    ) {
-                        collect(field, ids);
-                    }
-                }
-            }
-            Value::Array(fields) => fields.iter().for_each(|field| collect(field, ids)),
-            _ => {}
-        }
-    }
-    let schemas = table.json()["schemas"].as_array().unwrap();
-    if schemas.len() == 1 {
-        return true;
-    }
-    let mut ordered: Vec<_> = schemas.iter().collect();
-    ordered.sort_unstable_by_key(|s| s["schema-id"].as_i64());
-    let mut earlier = BTreeSet::new();
-    ordered.into_iter().all(|schema| {
-        let mut ids = BTreeSet::new();
-        collect(schema, &mut ids);
-        let retained = earlier.is_subset(&ids);
-        earlier = ids;
-        retained
-    })
-}
-
 // Lists have unique canonical paths. Removing each match proves multiplicity
 // and comparing the complete descriptor also checks inherited row assignments.
 fn additions(
@@ -529,6 +490,34 @@ fn additions(
     Ok(Some(added))
 }
 
+fn all_retained_from_parent(
+    io: &dyn ObjectIO,
+    parent: &[ManifestFile],
+    child: &[ManifestFile],
+    child_id: i64,
+) -> Result<bool> {
+    let parent_keys: BTreeSet<String> = parent
+        .iter()
+        .map(|m| io.object_key(&m.manifest_path))
+        .collect::<Result<_>>()?;
+    for m in child {
+        if m.added_snapshot_id != child_id
+            && !parent_keys.contains(&io.object_key(&m.manifest_path)?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn may_need_full_history(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("unpublished existing data file")
+        || msg.contains("unpublished position delete")
+        || msg.contains("unreserved upgrade allocation")
+        || msg.contains("unverified or conflicting writer schema")
+}
+
 fn validate_snapshots(
     io: &dyn ObjectIO,
     prior: Option<&TableMetadata>,
@@ -570,6 +559,7 @@ fn validate_snapshots(
     }
     let mut lists = Lists::default();
     let mut deltas = BTreeMap::new();
+    let mut tier2b_skipped_ancestors = false;
     if let Some(p) = prior.filter(|p| incremental && manifest::retains_branch_heads(p, next)) {
         let new: Vec<_> = snapshots
             .iter()
@@ -579,26 +569,45 @@ fn validate_snapshots(
         if new.is_empty() {
             return Ok(());
         }
-        // Restrict Tier 2 incremental delta validation to single-snapshot commits;
-        // multi-snapshot commits fall back to Tier 1A deduplicated batch reads.
+        // Single-snapshot commits advancing an already-published branch head only need
+        // `parent` + `s` (or all prior branch heads on multi-branch tables), never the
+        // full S-snapshot history, because `prior` is immutable and already validated
+        // under the same schema & format version.
         if new.len() == 1
-            && no_field_drops(p)
-            && no_field_drops(next)
             && (p.json()["schemas"]
                 .as_array()
                 .is_some_and(|schemas| schemas.len() == 1)
                 || p.snapshots().values().all(|s| s.schema_id.is_some()))
         {
             let s = new[0];
-            if !s.summary.contains_key("gooseflow.manifests-crc32")
-                && let Some(parent) = s.parent_snapshot_id.and_then(lookup)
+            let heads = p.branch_heads();
+            if let Some(parent) = s.parent_snapshot_id.and_then(|id| p.snapshots().get(&id))
+                && heads.contains(&parent.snapshot_id)
             {
                 lists.load(io, [parent, s])?;
-                if let Some(delta) = additions(io, lists.get(parent), lists.get(s), s.snapshot_id)?
+                if !s.summary.contains_key("gooseflow.manifests-crc32")
+                    && let Some(delta) =
+                        additions(io, lists.get(parent), lists.get(s), s.snapshot_id)?
                 {
-                    deltas.insert(s.snapshot_id, delta);
+                    // Tier 2a (O(ΔM)): pure append / DV addition — read only new manifests
+                    // (plus retained delete manifests when adding deletes).
                     history.seed_writers(p);
+                    deltas.insert(s.snapshot_id, delta);
                     snapshots.retain(|(_, _, published)| !published);
+                } else if all_retained_from_parent(
+                    io,
+                    lists.get(parent),
+                    lists.get(s),
+                    s.snapshot_id,
+                )? {
+                    // Tier 2b (O(M_cur + ΔM)): manifest merge / compaction / DML / rewrite —
+                    // validate `s` strictly against published branch head(s) without
+                    // rescanning historical snapshots S_1..S_{S-2}.
+                    history.seed_writers(p);
+                    tier2b_skipped_ancestors = p.snapshots().len() > heads.len();
+                    snapshots.retain(|(snap, _, _)| {
+                        heads.contains(&snap.snapshot_id) || snap.snapshot_id == s.snapshot_id
+                    });
                 }
             }
         }
@@ -617,27 +626,39 @@ fn validate_snapshots(
             .flat_map(|(s, _, _)| selected(s))
             .map(|m| m.manifest_path.as_str()),
     )?;
-    for (s, table, published) in snapshots {
-        let list = selected(s);
-        let decoded = decode(io, table, s, list, &objects)?;
-        if !deltas.is_empty() {
-            // Retained deletes have already passed publication checks. Seed
-            // their provenance before checking additions against them.
-            let split = list.partition_point(|m| m.added_snapshot_id == s.snapshot_id);
-            let count: usize = list[..split]
-                .iter()
-                .map(|m| m.added_files_count as usize)
-                .sum();
-            let (_, retained) = decoded.entries.split_at(count);
-            if !retained.is_empty() {
-                let parent = s.parent_snapshot_id.and_then(lookup).unwrap();
-                positions.observe(parent, &list[split..], retained, true, next.format())?;
+    let run = (|| -> Result<()> {
+        for (s, table, published) in snapshots {
+            let list = selected(s);
+            let decoded = decode(io, table, s, list, &objects)?;
+            if !deltas.is_empty() {
+                // Retained deletes have already passed publication checks. Seed
+                // their provenance before checking additions against them.
+                let split = list.partition_point(|m| m.added_snapshot_id == s.snapshot_id);
+                let count: usize = list[..split]
+                    .iter()
+                    .map(|m| m.added_files_count as usize)
+                    .sum();
+                let (_, retained) = decoded.entries.split_at(count);
+                if !retained.is_empty() {
+                    let parent = s.parent_snapshot_id.and_then(lookup).unwrap();
+                    positions.observe(parent, &list[split..], retained, true, next.format())?;
+                }
             }
+            history.observe_decoded(prior, s, list, &decoded)?;
+            positions.observe(s, list, &decoded.entries, published, next.format())?;
         }
-        history.observe_decoded(prior, s, list, &decoded)?;
-        positions.observe(s, list, &decoded.entries, published, next.format())?;
+        history.validate_writers(prior, next)
+    })();
+    match run {
+        Ok(()) => Ok(()),
+        Err(err) if tier2b_skipped_ancestors && may_need_full_history(&err) => {
+            // Valid commits that reference a skipped non-head ancestor (e.g., revert/cherry-pick
+            // or multi-branch v2->v3 upgrade donor copy) fall back to full-history validation to
+            // maintain exact behavioral parity with `strict_history_validation = true`.
+            validate_snapshots(io, prior, next, false)
+        }
+        Err(err) => Err(err),
     }
-    history.validate_writers(prior, next)
 }
 
 fn validate_transition_with_options(
