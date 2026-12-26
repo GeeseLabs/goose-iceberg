@@ -97,6 +97,18 @@ impl CasObjectStore for Store {
         self.files.lock().unwrap().remove(path);
         Ok(())
     }
+    fn delete_if_match(&self, path: &str, expected: &str) -> Result<ConditionalWrite> {
+        let mut files = self.files.lock().unwrap();
+        match files.get(path) {
+            Some(obj) if obj.etag == expected => {
+                files.remove(path);
+                Ok(ConditionalWrite::Written {
+                    etag: expected.to_owned(),
+                })
+            }
+            _ => Ok(ConditionalWrite::PreconditionFailed),
+        }
+    }
     fn delete_many(&self, keys: &[String]) -> Result<(), S3CasError> {
         self.delete_batches.lock().unwrap().push(keys.len());
         let mut files = self.files.lock().unwrap();

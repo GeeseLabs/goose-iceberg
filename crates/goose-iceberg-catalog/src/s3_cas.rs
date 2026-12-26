@@ -132,21 +132,12 @@ pub trait CasObjectStore: ObjectIO {
         Ok(())
     }
 
-    /// Conditionally delete an object only if its current ETag matches `expected_etag`.
+    /// Atomically delete an object only if its current ETag matches `expected_etag`
+    /// (`If-Match: <expected_etag>`).
     ///
-    /// Backends supporting native conditional delete can override this method.
-    fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite> {
-        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
-        match self.get_with_etag(path)? {
-            Some(obj) if obj.etag == expected_etag => {
-                self.delete(path)?;
-                Ok(ConditionalWrite::Written {
-                    etag: expected_etag.to_owned(),
-                })
-            }
-            _ => Ok(ConditionalWrite::PreconditionFailed),
-        }
-    }
+    /// Backends must implement true conditional deletion rather than a non-atomic
+    /// read-then-delete sequence.
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite>;
 
     /// List absolute object locations under `prefix`, sorted lexically.
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>>;
@@ -392,14 +383,19 @@ impl S3CasCatalog {
         &self.store
     }
 
-    /// Compute the default table data/metadata location under the warehouse root.
+    /// Compute a unique immutable default table data/metadata root under the warehouse.
+    ///
+    /// Each table root carries a fresh UUID so renaming a table and later creating and
+    /// purging a new table under the old identifier never overlaps the renamed table's
+    /// live objects.
     pub fn default_table_location(&self, ident: &TableIdent) -> Result<String> {
         validate_ident(ident)?;
         Ok(format!(
-            "{}/{}/{}",
+            "{}/{}/{}-{}",
             self.warehouse,
             ident.namespace.encoded_path(),
-            encode_segment(&ident.name)
+            encode_segment(&ident.name),
+            Uuid::new_v4()
         ))
     }
 
@@ -434,7 +430,7 @@ impl S3CasCatalog {
         if let Some(parent) = namespace.parent()
             && !self.namespace_exists(&parent)?
         {
-            let _ = self.store.delete(&path);
+            let _ = self.store.delete_if_match(&path, &etag);
             return Err(S3CasError::NamespaceNotFound(parent).into());
         }
         Ok(LoadedNamespace {
@@ -571,9 +567,9 @@ impl S3CasCatalog {
     pub fn drop_namespace(&self, namespace: &Namespace) -> Result<()> {
         validate_namespace(namespace)?;
         let marker_path = self.namespace_marker_path(namespace);
-        if self.store.get_with_etag(&marker_path)?.is_none() {
+        let Some(marker) = self.store.get_with_etag(&marker_path)? else {
             return Err(S3CasError::NamespaceNotFound(namespace.clone()).into());
-        }
+        };
 
         let tables_prefix = format!("{}/{}/", self.tables_root(), namespace.encoded_path());
         if !self.store.list_prefix(&tables_prefix)?.is_empty() {
@@ -592,7 +588,14 @@ impl S3CasCatalog {
             }
         }
 
-        self.store.delete(&marker_path)
+        match self.store.delete_if_match(&marker_path, &marker.etag)? {
+            ConditionalWrite::Written { .. } => Ok(()),
+            ConditionalWrite::PreconditionFailed => Err(CatalogError::CommitConflict {
+                resource: namespace.to_string(),
+                detail: format!("expected etag {}", marker.etag),
+            }
+            .into()),
+        }
     }
 
     /// Atomically create a table by staging its initial immutable metadata file
@@ -644,8 +647,12 @@ impl S3CasCatalog {
         };
         // Linearize against a concurrent create_view on the same identifier.
         if self.view_exists(ident)? {
-            let _ = self.store.delete(&pointer_path);
-            let _ = self.store.delete(&metadata_location);
+            if matches!(
+                self.store.delete_if_match(&pointer_path, &etag),
+                Ok(ConditionalWrite::Written { .. })
+            ) {
+                let _ = self.store.delete(&metadata_location);
+            }
             return Err(CatalogError::AlreadyExists(ident.to_string()).into());
         }
         Ok(CommittedTable {
@@ -1028,14 +1035,14 @@ impl S3CasCatalog {
 
         // Linearize against a concurrent create_view on the destination identifier.
         if self.view_exists(to)? {
-            let _ = self.store.delete(&to_path);
+            let _ = self.store.delete_if_match(&to_path, &dst_etag);
             return Err(CatalogError::AlreadyExists(to.to_string()).into());
         }
 
         match self.store.delete_if_match(&from_path, &src.etag) {
             Ok(ConditionalWrite::Written { .. }) => {}
             Ok(ConditionalWrite::PreconditionFailed) => {
-                let _ = self.store.delete(&to_path);
+                let _ = self.store.delete_if_match(&to_path, &dst_etag);
                 return Err(S3CasError::CommitConflict {
                     table: from.clone(),
                     expected_etag: Some(src.etag),
@@ -1116,7 +1123,7 @@ impl S3CasCatalog {
         };
         // Linearize against a concurrent create_table on the same identifier.
         if self.table_exists(ident)? {
-            let _ = self.store.delete(&path);
+            let _ = self.store.delete_if_match(&path, &etag);
             return Err(CatalogError::AlreadyExists(ident.to_string()).into());
         }
         Ok(LoadedView {
@@ -1496,8 +1503,14 @@ impl S3CasTableHandle {
                 };
                 // Linearize against a concurrent create_view on the same identifier.
                 if self.catalog.view_exists(&self.ident)? {
-                    let _ = self.catalog.store.delete(&self.pointer_path);
-                    let _ = self.catalog.store.delete(&metadata_location);
+                    if matches!(
+                        self.catalog
+                            .store
+                            .delete_if_match(&self.pointer_path, &etag),
+                        Ok(ConditionalWrite::Written { .. })
+                    ) {
+                        let _ = self.catalog.store.delete(&metadata_location);
+                    }
                     return Err(CatalogError::AlreadyExists(self.ident.to_string()).into());
                 }
                 Ok(etag)

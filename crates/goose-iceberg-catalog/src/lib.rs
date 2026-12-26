@@ -410,12 +410,12 @@ impl PositionHistory {
                 let file = entry.provenance()?;
                 let can_add = version == 2 && entry.snapshot == s.snapshot_id;
                 let expired_origin = published && !self.snapshots.contains(&entry.snapshot);
-                if !can_add && !expired_origin {
-                    ensure!(
-                        self.files.get(&file.path) == Some(&file),
-                        "unpublished position delete, merge new positions into a replacement Puffin deletion vector"
-                    );
-                } else {
+                if !can_add && !expired_origin && self.files.get(&file.path) != Some(&file) {
+                    return Err(manifest::HistoryValidationError::new(
+                        "unpublished position delete, merge new positions into a replacement Puffin deletion vector",
+                    )
+                    .into());
+                } else if can_add || expired_origin {
                     // Only a v2 origin or a published snapshot with an expired
                     // origin may establish a file's provenance.
                     let old = self
@@ -424,12 +424,14 @@ impl PositionHistory {
                         .or_insert_with(|| file.clone());
                     ensure!(*old == file, "inconsistent position delete file history");
                 }
-                if !published || self.snapshots.contains(&m.added_snapshot_id) {
-                    ensure!(
-                        m.added_snapshot_id == s.snapshot_id
-                            || self.manifests.get(&manifest) == Some(&origin),
-                        "unpublished position delete manifest"
-                    );
+                if (!published || self.snapshots.contains(&m.added_snapshot_id))
+                    && m.added_snapshot_id != s.snapshot_id
+                    && self.manifests.get(&manifest) != Some(&origin)
+                {
+                    return Err(manifest::HistoryValidationError::new(
+                        "unpublished position delete manifest",
+                    )
+                    .into());
                 }
                 ensure!(
                     self.manifests
@@ -519,11 +521,8 @@ fn all_retained_from_parent(
 }
 
 fn may_need_full_history(err: &anyhow::Error) -> bool {
-    let msg = err.to_string();
-    msg.contains("unpublished existing data file")
-        || msg.contains("unpublished position delete")
-        || msg.contains("unreserved upgrade allocation")
-        || msg.contains("unverified or conflicting writer schema")
+    err.chain()
+        .any(|cause| cause.is::<manifest::HistoryValidationError>())
 }
 
 fn validate_snapshots(
