@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use anyhow::ensure;
 use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::Catalog;
@@ -673,49 +674,41 @@ impl CasObjectStore for OpendalObjectIO {
             "conditional ETag deletes require an object store backend"
         );
         let cap = self.op.info().capability();
-        if cap.delete_with_if_match {
-            let opts = options::DeleteOptions {
-                if_match: Some(expected_etag.to_owned()),
-                ..Default::default()
+        ensure!(
+            cap.delete_with_if_match,
+            "object store backend does not support atomic conditional delete (If-Match)"
+        );
+        let opts = options::DeleteOptions {
+            if_match: Some(expected_etag.to_owned()),
+            ..Default::default()
+        };
+        let args = OpDelete::from_options(&cap, opts)?;
+        let op = self.op.clone();
+        let etag = expected_etag.to_owned();
+        self.wait_owned(async move {
+            let mut d = op.service().delete(op.context())?;
+            let result = match d.delete(&key, args).await {
+                Ok(()) => d.close().await,
+                Err(err) => Err(err),
             };
-            let args = OpDelete::from_options(&cap, opts)?;
-            let op = self.op.clone();
-            let etag = expected_etag.to_owned();
-            let native = self.wait_owned(async move {
-                let mut d = op.service().delete(op.context())?;
-                let result = match d.delete(&key, args).await {
-                    Ok(()) => d.close().await,
-                    Err(err) => Err(err),
-                };
-                match result {
-                    Ok(()) => Ok(Some(ConditionalWrite::Written { etag })),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::ConditionNotMatch
-                                | ErrorKind::Conflict
-                                | ErrorKind::NotFound
-                        ) =>
-                    {
-                        Ok(Some(ConditionalWrite::PreconditionFailed))
-                    }
-                    Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
-                    Err(e) => Err(anyhow::Error::from(e)),
+            match result {
+                Ok(()) => Ok(ConditionalWrite::Written { etag }),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConditionNotMatch | ErrorKind::Conflict | ErrorKind::NotFound
+                    ) =>
+                {
+                    Ok(ConditionalWrite::PreconditionFailed)
                 }
-            })?;
-            if let Some(result) = native {
-                return Ok(result);
+                Err(e) if e.kind() == ErrorKind::Unsupported => {
+                    bail!(
+                        "object store backend does not support atomic conditional delete (If-Match): {e}"
+                    )
+                }
+                Err(e) => Err(anyhow::Error::from(e)),
             }
-        }
-        match self.get_with_etag(path)? {
-            Some(obj) if obj.etag == expected_etag => {
-                StorageOps::delete(self, path)?;
-                Ok(ConditionalWrite::Written {
-                    etag: expected_etag.to_owned(),
-                })
-            }
-            _ => Ok(ConditionalWrite::PreconditionFailed),
-        }
+        })
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {

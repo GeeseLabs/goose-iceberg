@@ -895,6 +895,25 @@ fn check_list_header(snap: &Snapshot, bytes: &[u8], list: &Container<'_>) -> Res
     Ok(v3)
 }
 
+/// Typed history-validation error raised when an incremental (Tier 2b) pass
+/// encounters a reference that may only be provable with full snapshot history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryValidationError(String);
+
+impl HistoryValidationError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for HistoryValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HistoryValidationError {}
+
 #[derive(Default)]
 struct PathHistory {
     // A missing key means the object wasn't live. A null allocation means it
@@ -935,13 +954,17 @@ impl PathHistory {
             Some(None) => {
                 // A sibling upgrading the same v2 object may copy a published
                 // assignment or reserve its own disjoint IDs.
-                ensure!(
-                    first.is_none()
-                        || self.published.contains(&first)
-                        || snapshot.allocation()?.is_some_and(|range| first
-                            .is_some_and(|start| start >= range.start && start <= range.end)),
-                    "unreserved upgrade allocation for {path}"
-                );
+                if !(first.is_none()
+                    || self.published.contains(&first)
+                    || snapshot.allocation()?.is_some_and(|range| {
+                        first.is_some_and(|start| start >= range.start && start <= range.end)
+                    }))
+                {
+                    return Err(HistoryValidationError::new(format!(
+                        "unreserved upgrade allocation for {path}"
+                    ))
+                    .into());
+                }
             }
             None => ensure!(
                 self.by_snapshot.is_empty() || self.published.contains(&first),
@@ -1059,12 +1082,12 @@ impl AllocationHistory {
                 let previous = history.ancestor(&self.parents, snapshot);
                 let added = e.snapshot == snapshot.snapshot_id
                     && e.file_sequence == snapshot.sequence_number;
-                if !added {
-                    ensure!(
-                        previous.is_some(),
+                if !added && previous.is_none() {
+                    return Err(HistoryValidationError::new(format!(
                         "unpublished existing data file {}",
                         e.path
-                    );
+                    ))
+                    .into());
                 }
                 history.check(previous, snapshot, &e.path, e.first_row)?;
                 if added {
@@ -1110,10 +1133,12 @@ impl AllocationHistory {
             }
             // Retained ADDED manifests can outlive their creating snapshot.
             // A proposal cannot invent an expired origin or change its writer.
-            ensure!(
-                data.writer == Some(id) || (data.writer.is_none() && (published || added_here)),
-                "unverified or conflicting writer schema for {key}"
-            );
+            if !(data.writer == Some(id) || (data.writer.is_none() && (published || added_here))) {
+                return Err(HistoryValidationError::new(format!(
+                    "unverified or conflicting writer schema for {key}"
+                ))
+                .into());
+            }
             data.writer = Some(id);
         }
         if let Some(id) = schema

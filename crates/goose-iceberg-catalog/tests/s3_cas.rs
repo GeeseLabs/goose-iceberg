@@ -238,6 +238,7 @@ impl CasObjectStore for InMemoryCasStore {
 
     fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite> {
         self.validate_object_path(path)?;
+        anyhow::ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
         let hook = {
             let mut guard = self.state.lock().unwrap();
             if let Some((suffix, _)) = guard.before_delete_if_match.as_ref()
@@ -1973,5 +1974,112 @@ fn managed_view_writes_and_ambiguous_pointers() -> Result<()> {
     );
     catalog.drop_view_with_origin(&id, &WriteOrigin::Override)?;
     assert_eq!(catalog.resolve_object(&id)?, Some(CatalogObjectKind::Table));
+    Ok(())
+}
+
+#[test]
+fn rename_recreate_and_drop_purge_preserves_renamed_table_data() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("analytics")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+    let orig = TableIdent::new(ns.clone(), "events")?;
+    let renamed = TableIdent::new(ns, "events_archive")?;
+
+    let loc_a = catalog.default_table_location(&orig)?;
+    let meta_a = empty_metadata(&loc_a, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?;
+    catalog.create_table(&orig, &meta_a)?;
+    let live_data = format!("{loc_a}/data/00000.parquet");
+    store.put(&live_data, b"live-parquet-bytes")?;
+
+    catalog.rename_table(&orig, &renamed)?;
+
+    let loc_new = catalog.default_table_location(&orig)?;
+    assert_ne!(
+        loc_a, loc_new,
+        "recreated table under old identifier must get a distinct immutable UUID root"
+    );
+    let meta_new = empty_metadata(&loc_new, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")?;
+    catalog.create_table(&orig, &meta_new)?;
+    let temp_data = format!("{loc_new}/data/00000.parquet");
+    store.put(&temp_data, b"temp-parquet-bytes")?;
+
+    catalog.drop_table(&orig, true)?;
+    assert!(!catalog.table_exists(&orig)?);
+    assert!(store.get(&temp_data).is_err());
+
+    // Renamed table's live metadata and data objects must remain intact.
+    let loaded = catalog.load_table(&renamed)?;
+    assert_eq!(
+        loaded.metadata.json()["table-uuid"],
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    );
+    assert_eq!(store.get(&live_data)?, b"live-parquet-bytes");
+    Ok(())
+}
+
+#[test]
+fn rename_rollback_preserves_concurrently_updated_destination_pointer() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let catalog = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("analytics")?;
+    catalog.create_namespace(&ns, BTreeMap::new())?;
+    let src = TableIdent::new(ns.clone(), "src")?;
+    let dst = TableIdent::new(ns, "dst")?;
+
+    let src_loc = catalog.default_table_location(&src)?;
+    let m_src = empty_metadata(&src_loc, "cccccccc-cccc-4ccc-8ccc-cccccccccccc")?;
+    catalog.create_table(&src, &m_src)?;
+
+    // After rename writes `dst`, concurrently drop `src` (forcing rename to fail on
+    // `delete_if_match(from_path)`) AND commit a newer version onto `dst` (advancing its ETag).
+    // Conditional rollback (`delete_if_match(to_path, dst_etag)`) must NOT clobber the newer `dst`.
+    let cat_hook = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let src_hook = src.clone();
+    let dst_hook = dst.clone();
+    store.state.lock().unwrap().after_put_if_not_exists = Some((
+        "/dst.json".to_owned(),
+        Box::new(move |_st, _path| {
+            cat_hook.drop_table(&src_hook, false).unwrap();
+            let loaded = cat_hook.load_table(&dst_hook).unwrap();
+            let mut updated_json = loaded.metadata.json().clone();
+            updated_json["last-updated-ms"] = serde_json::json!(9_999_999);
+            let updated = TableMetadata::validate(updated_json).unwrap();
+            cat_hook
+                .commit_table(&dst_hook, &loaded.etag, &updated)
+                .unwrap();
+        }),
+    ));
+
+    let err = catalog.rename_table(&src, &dst).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<S3CasError>(),
+        Some(S3CasError::CommitConflict { .. })
+    ));
+    let surviving = catalog.load_table(&dst)?;
+    assert_eq!(surviving.metadata.json()["last-updated-ms"], 9_999_999);
+    Ok(())
+}
+
+#[test]
+fn delete_if_match_rejects_stale_etag_atomically() -> Result<()> {
+    let store = InMemoryCasStore::new();
+    let path = format!("{WAREHOUSE}/_catalog/tables/db/t.json");
+    let ConditionalWrite::Written { etag: e1 } = store.put_if_not_exists(&path, b"v1")? else {
+        panic!("expected initial write");
+    };
+    let ConditionalWrite::Written { etag: e2 } = store.put_if_match(&path, &e1, b"v2")? else {
+        panic!("expected update");
+    };
+    assert_eq!(
+        store.delete_if_match(&path, &e1)?,
+        ConditionalWrite::PreconditionFailed
+    );
+    assert_eq!(store.get(&path)?, b"v2");
+    assert_eq!(
+        store.delete_if_match(&path, &e2)?,
+        ConditionalWrite::Written { etag: e2 }
+    );
+    assert!(store.get(&path).is_err());
     Ok(())
 }
