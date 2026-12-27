@@ -288,7 +288,7 @@ pub fn write_equality_deletes(
                 .context("unknown equality field")?;
             ensure!(
                 f.ty.as_primitive()
-                    .is_some_and(|ty| !matches!(ty, "float" | "double" | "unknown")),
+                    .is_some_and(|ty| !matches!(ty, "float" | "double" | "unknown" | "variant")),
                 "invalid nested or floating-point equality key"
             );
             Ok(f.clone())

@@ -111,6 +111,9 @@ impl Transform {
         let Some(ty) = ty.as_primitive() else {
             return false;
         };
+        if ty == "variant" {
+            return false;
+        }
         match self {
             Self::Identity => ty != "unknown",
             Self::Void => true,

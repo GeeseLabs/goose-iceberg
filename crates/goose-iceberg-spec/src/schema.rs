@@ -91,7 +91,8 @@ impl Schema {
             }
             if let Some(ty) = column.ty.as_primitive() {
                 validate_primitive(ty)?;
-                if column.required_path && !matches!(ty, "float" | "double" | "unknown") {
+                if column.required_path && !matches!(ty, "float" | "double" | "unknown" | "variant")
+                {
                     identifiers.insert(column.id);
                 }
             }
@@ -343,6 +344,7 @@ fn validate_primitive(ty: &str) -> Result<()> {
                 | "timestamp_ns"
                 | "timestamptz_ns"
                 | "unknown"
+                | "variant"
         ) || fixed_width(ty).is_some()
             || decimal_type(ty).is_some(),
         "unsupported field type {ty}"
@@ -495,6 +497,8 @@ impl Field {
                 };
                 Literal::TimestampNanos(t.unix_timestamp_nanos().try_into()?)
             }
+            "unknown" => bail!("non-null unknown defaults are unsupported"),
+            "variant" => bail!("non-null variant defaults are unsupported"),
             _ if ty == "binary" || fixed_width(ty).is_some() => {
                 let hex = text()?;
                 ensure!(hex.is_ascii() && hex.len() % 2 == 0, "invalid hex");

@@ -13,6 +13,9 @@
 # limitations under the License.
 
 [advisories]
+# Chrono has no maintained release. Arrow/Parquet require it for temporal types.
+# Revisit when their locked releases have migrated. This advisory is informational.
+ignore = ["RUSTSEC-2026-0543"]
 yanked = "deny"
 
 [licenses]

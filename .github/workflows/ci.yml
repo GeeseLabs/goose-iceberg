@@ -67,6 +67,8 @@ jobs:
         run: |
           cargo tree --locked -p goose-iceberg-spec --prefix none > "$RUNNER_TEMP/spec-tree"
           if grep -E '^(arrow|parquet|tokio|reqwest|opendal)(-| )' "$RUNNER_TEMP/spec-tree"; then exit 1; fi
+          cargo tree --locked -p goose-iceberg-workspace --prefix none > "$RUNNER_TEMP/workspace-tree"
+          if grep -E '^(arrow|parquet|tokio|reqwest|opendal|schemars|serde-saphyr|apache-avro|roaring)(-| )' "$RUNNER_TEMP/workspace-tree"; then exit 1; fi
       - name: Check clippy
         run: |
           cargo +stable clippy --locked --workspace --all-targets -- -D warnings
