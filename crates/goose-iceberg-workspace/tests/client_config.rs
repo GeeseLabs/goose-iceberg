@@ -175,6 +175,88 @@ token_file = "dev.tok"
 }
 
 #[test]
+fn anchor_paths_expands_tilde_without_prepending_base_dir() {
+    let raw = r#"
+[connection.tilde]
+endpoint = "https://prod.example"
+token_file = "~/.config/goose/prod.tok"
+
+[connection.rel]
+endpoint = "https://staging.example"
+token_file = "tokens/prod.tok"
+
+[connection.abs]
+endpoint = "https://corp.example"
+token_file = "/etc/goose/corp.tok"
+"#;
+
+    let mut with_home = ClientConfig::parse_str(raw).unwrap();
+    with_home.anchor_paths_with_home(Path::new("/srv/config"), Some(Path::new("/home/alice")));
+    assert_eq!(
+        with_home.connection("tilde").unwrap().token_file.as_deref(),
+        Some(Path::new("/home/alice/.config/goose/prod.tok"))
+    );
+    assert_eq!(
+        with_home.connection("rel").unwrap().token_file.as_deref(),
+        Some(Path::new("/srv/config/tokens/prod.tok"))
+    );
+    assert_eq!(
+        with_home.connection("abs").unwrap().token_file.as_deref(),
+        Some(Path::new("/etc/goose/corp.tok"))
+    );
+
+    // When home is unavailable, leading `~` stays untouched and is never joined onto `base_dir`.
+    let mut without_home = ClientConfig::parse_str(raw).unwrap();
+    without_home.anchor_paths_with_home(Path::new("/srv/config"), None);
+    assert_eq!(
+        without_home
+            .connection("tilde")
+            .unwrap()
+            .token_file
+            .as_deref(),
+        Some(Path::new("~/.config/goose/prod.tok"))
+    );
+    assert_eq!(
+        without_home
+            .connection("rel")
+            .unwrap()
+            .token_file
+            .as_deref(),
+        Some(Path::new("/srv/config/tokens/prod.tok"))
+    );
+    assert_eq!(
+        without_home
+            .connection("abs")
+            .unwrap()
+            .token_file
+            .as_deref(),
+        Some(Path::new("/etc/goose/corp.tok"))
+    );
+
+    // Loading from disk with `~/` never corrupts the path with `<base_dir>/~/...`.
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("goose.toml");
+    fs::write(&cfg_path, raw).unwrap();
+    let loaded = ClientConfig::load_from_path(&cfg_path).unwrap();
+    let tilde_path = loaded
+        .connection("tilde")
+        .unwrap()
+        .token_file
+        .as_ref()
+        .unwrap();
+    assert!(
+        !tilde_path.starts_with(dir.path()),
+        "tilde token_file must not be prefixed with base_dir: {}",
+        tilde_path.display()
+    );
+    assert!(
+        tilde_path.ends_with(Path::new(".config/goose/prod.tok")),
+        "unexpected expanded path: {}",
+        tilde_path.display()
+    );
+}
+
+#[test]
 fn discovers_goose_toml_first_with_config_toml_fallback() {
     let make_env = |pairs: &[(&str, &str)]| {
         let map: BTreeMap<String, String> = pairs

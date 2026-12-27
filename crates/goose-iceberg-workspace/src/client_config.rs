@@ -224,17 +224,34 @@ impl ClientConfig {
         Ok(cfg)
     }
 
-    /// Anchor relative `token_file` paths in all named connections against `base_dir`.
+    /// Anchor relative `token_file` paths in all named connections against `base_dir`,
+    /// expanding leading `~/` paths against the current user's home directory.
     pub fn anchor_paths(&mut self, base_dir: &Path) {
+        let home = user_home_dir_with(&|k| std::env::var(k).ok());
+        self.anchor_paths_with_home(base_dir, home.as_deref());
+    }
+
+    /// Anchor relative `token_file` paths against `base_dir` using an explicit `home`
+    /// directory for leading `~` expansion.
+    ///
+    /// - Leading `~` / `~/...` expands against `home` when provided, or is left untouched when
+    ///   `home` is `None` (never prefixed with `base_dir`).
+    /// - Absolute paths are left untouched.
+    /// - Other relative paths are joined onto `base_dir`.
+    pub fn anchor_paths_with_home(&mut self, base_dir: &Path, home: Option<&Path>) {
         for conn in self
             .connection
             .values_mut()
             .chain(self.connections.values_mut())
         {
-            if let Some(ref mut token_file) = conn.token_file
-                && token_file.is_relative()
-            {
-                *token_file = base_dir.join(&*token_file);
+            if let Some(ref mut token_file) = conn.token_file {
+                if let Ok(tail) = token_file.strip_prefix("~") {
+                    if let Some(home_dir) = home {
+                        *token_file = home_dir.join(tail);
+                    }
+                } else if token_file.is_relative() {
+                    *token_file = base_dir.join(&*token_file);
+                }
             }
         }
     }
@@ -328,6 +345,15 @@ impl ClientConfig {
     }
 }
 
+fn user_home_dir_with(lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let home = if cfg!(windows) {
+        non_empty_env_with("USERPROFILE", lookup).or_else(|| non_empty_env_with("HOME", lookup))
+    } else {
+        non_empty_env_with("HOME", lookup)
+    };
+    home.map(PathBuf::from)
+}
+
 fn user_goose_config_dir_with(lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if let Some(xdg) = non_empty_env_with("XDG_CONFIG_HOME", lookup) {
         let path = PathBuf::from(&xdg);
@@ -335,12 +361,7 @@ fn user_goose_config_dir_with(lookup: &impl Fn(&str) -> Option<String>) -> Optio
             return Some(path.join("goose"));
         }
     }
-    let home = if cfg!(windows) {
-        non_empty_env_with("USERPROFILE", lookup).or_else(|| non_empty_env_with("HOME", lookup))
-    } else {
-        non_empty_env_with("HOME", lookup)
-    };
-    home.map(|h| PathBuf::from(h).join(".config").join("goose"))
+    user_home_dir_with(lookup).map(|h| h.join(".config").join("goose"))
 }
 
 /// Resolve the user client config path using:
