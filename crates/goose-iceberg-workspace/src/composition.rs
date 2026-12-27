@@ -229,7 +229,7 @@ fn validate_section_patches(
                     "limits",
                 ],
                 Some("remote") => &["type", "endpoint", "auth", "read_only"],
-                Some("iceberg" | "iceberg-s3" | "iceberg_s3" | "directory") => {
+                Some("cas" | "iceberg" | "iceberg-s3" | "iceberg_s3" | "directory") => {
                     &["type", "uri", "auth", "read_only", "limits"]
                 }
                 Some("sample") => &["type", "dataset", "sf", "seed"],
@@ -303,7 +303,7 @@ fn patch<T: Serialize + DeserializeOwned>(
         if section == "catalogs"
             && matches!(
                 fields.get("type").and_then(Value::as_str),
-                Some("iceberg_s3" | "iceberg-s3")
+                Some("cas" | "iceberg_s3" | "iceberg-s3")
             )
         {
             fields.insert("type".into(), Value::String("iceberg".into()));

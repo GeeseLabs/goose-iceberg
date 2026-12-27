@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Serverless object-store Iceberg catalog driver using S3 conditional writes
+//! Serverless object-store CAS catalog driver using S3 conditional writes
 //! (`If-None-Match: *` and `If-Match: <etag>`).
 //!
 //! Layout under a normalized warehouse prefix `W`:
 //!
+//! - Catalog marker: `W/_catalog/catalog_meta.json`
 //! - Namespace marker: `W/_catalog/namespaces/<encoded-levels>/_namespace.json`
-//! - Table pointer: `W/_catalog/tables/<encoded-levels>/<encoded-table>.json`
+//! - Table pointer (Iceberg or generic format):
+//!   `W/_catalog/tables/<encoded-levels>/<encoded-table>.json`
 //! - View metadata: `W/_catalog/views/<encoded-levels>/<encoded-view>.json`
-//! - Immutable metadata: `<table-location>/metadata/v<version>-<uuid>.metadata.json`
+//! - Immutable Iceberg metadata: `<table-location>/metadata/v<version>-<uuid>.metadata.json`
 //!
 //! Every identifier segment is percent-encoded so that `.` is escaped (`%2E`).
 //! As a result, `_namespace.json` and `<table-name>.json` can never collide
@@ -53,17 +55,41 @@ use crate::Conflict;
 use crate::CreateViewRequest;
 use crate::DurabilityUncertain;
 use crate::LoadedView;
+use crate::MANAGED_BY_PROPERTY;
 use crate::ObjectIO;
 use crate::ReplaceViewRequest;
 use crate::ViewCatalog;
 use crate::WriteOrigin;
 use crate::check_managed_table_write;
+use crate::check_managed_write;
+use crate::table_properties;
 use crate::validate_transition_with_options;
 
-const POINTER_FORMAT_VERSION: u32 = 1;
-const NAMESPACE_FORMAT_VERSION: u32 = 1;
-const CATALOG_DIR: &str = "_catalog";
-const NAMESPACE_MARKER: &str = "_namespace.json";
+pub(crate) const POINTER_FORMAT_VERSION: u32 = 1;
+pub(crate) const NAMESPACE_FORMAT_VERSION: u32 = 1;
+pub(crate) const CATALOG_DIR: &str = "_catalog";
+pub(crate) const NAMESPACE_MARKER: &str = "_namespace.json";
+
+/// Canonical `engine` identifier recorded in `_catalog/catalog_meta.json`.
+pub const CATALOG_META_ENGINE: &str = "goose-cas-catalog";
+
+/// Supported `format_version` for `_catalog/catalog_meta.json`.
+pub const CATALOG_META_FORMAT_VERSION: u32 = 1;
+
+/// Filename of the self-describing catalog marker under `<warehouse>/_catalog/`.
+pub const CATALOG_META_FILE: &str = "catalog_meta.json";
+
+/// Canonical format string for Apache Iceberg table pointers.
+pub const ICEBERG_TABLE_FORMAT: &str = "iceberg";
+
+/// Default `format` value (`"iceberg"`) when deserializing legacy v1 table pointers.
+pub fn default_iceberg_format() -> String {
+    ICEBERG_TABLE_FORMAT.to_owned()
+}
+
+fn default_catalog_meta_engine() -> String {
+    CATALOG_META_ENGINE.to_owned()
+}
 
 /// Percent-encode every byte except ASCII alphanumeric, `-`, and `_`.
 /// Escaping `.` prevents any collision between identifier segments and
@@ -301,13 +327,30 @@ impl From<anyhow::Error> for S3CasError {
     }
 }
 
+/// Self-describing `_catalog/catalog_meta.json` marker at the root of `<warehouse>/_catalog/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogMeta {
+    #[serde(default = "default_catalog_meta_engine")]
+    pub engine: String,
+    pub format_version: u32,
+}
+
+impl Default for CatalogMeta {
+    fn default() -> Self {
+        Self {
+            engine: default_catalog_meta_engine(),
+            format_version: CATALOG_META_FORMAT_VERSION,
+        }
+    }
+}
+
 /// On-store namespace marker document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct NamespaceRecord {
-    format_version: u32,
-    namespace: Vec<String>,
+pub(crate) struct NamespaceRecord {
+    pub(crate) format_version: u32,
+    pub(crate) namespace: Vec<String>,
     #[serde(default)]
-    properties: BTreeMap<String, String>,
+    pub(crate) properties: BTreeMap<String, String>,
 }
 
 /// Loaded namespace metadata and current object ETag.
@@ -332,11 +375,235 @@ pub struct NamespacePropertiesUpdate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TablePointer {
     pub format_version: u32,
+    #[serde(default = "default_iceberg_format")]
+    pub format: String,
     pub table_uuid: String,
     pub metadata_version: u64,
     pub metadata_location: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_metadata_location: Option<String>,
+}
+
+/// On-store JSON pointer for a non-Iceberg table stored in `<warehouse>/_catalog/tables/`
+/// (for example `"parquet"`, `"goose"`, `"csv"`, `"jsonl"`, `"tsv"`, `"avro"`, or custom plugins).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenericTablePointer {
+    pub format_version: u32,
+    pub format: String,
+    pub table_uuid: String,
+    pub location: String,
+    #[serde(default)]
+    pub properties: BTreeMap<String, String>,
+}
+
+impl GenericTablePointer {
+    /// Construct and validate a generic (non-Iceberg) v1 table pointer.
+    pub fn new(
+        format: impl Into<String>,
+        table_uuid: impl Into<String>,
+        location: impl Into<String>,
+        properties: BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let location = normalize_table_location(&location.into())?;
+        let pointer = Self {
+            format_version: POINTER_FORMAT_VERSION,
+            format: format.into(),
+            table_uuid: table_uuid.into(),
+            location,
+            properties,
+        };
+        pointer.validate()?;
+        Ok(pointer)
+    }
+
+    /// Construct and validate a generic (non-Iceberg) v1 table pointer with a freshly generated
+    /// v4 UUID.
+    pub fn with_generated_uuid(
+        format: impl Into<String>,
+        location: impl Into<String>,
+        properties: BTreeMap<String, String>,
+    ) -> Result<Self> {
+        Self::new(format, Uuid::new_v4().to_string(), location, properties)
+    }
+
+    /// Validate structural invariants of a generic table pointer.
+    pub fn validate(&self) -> Result<()> {
+        if self.format_version != POINTER_FORMAT_VERSION {
+            return Err(S3CasError::CorruptPointer {
+                path: "<generic-table-pointer>".into(),
+                detail: format!(
+                    "unsupported table pointer format_version {}",
+                    self.format_version
+                ),
+            }
+            .into());
+        }
+        if self.format.is_empty() || self.format.trim() != self.format || self.format.contains('\0')
+        {
+            return Err(S3CasError::InvalidIdentifier(
+                "table format cannot be empty, padded with whitespace, or contain NUL".into(),
+            )
+            .into());
+        }
+        if self.format.eq_ignore_ascii_case(ICEBERG_TABLE_FORMAT) {
+            return Err(S3CasError::InvalidIdentifier(
+                "generic table pointer format cannot be 'iceberg'; use Iceberg TablePointer".into(),
+            )
+            .into());
+        }
+        if self.table_uuid.trim().is_empty() || self.table_uuid.contains('\0') {
+            return Err(S3CasError::InvalidIdentifier(
+                "table_uuid cannot be empty or contain NUL".into(),
+            )
+            .into());
+        }
+        let _ = normalize_table_location(&self.location)?;
+        Ok(())
+    }
+
+    pub(crate) fn normalized(&self) -> Result<Self> {
+        self.validate()?;
+        let mut copy = self.clone();
+        copy.location = normalize_table_location(&self.location)?;
+        Ok(copy)
+    }
+}
+
+/// Loaded generic (non-Iceberg) table pointer paired with its identifier and current ETag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedGenericTable {
+    pub ident: TableIdent,
+    pub etag: String,
+    pub pointer: GenericTablePointer,
+}
+
+/// Summary of an atomic generic table property update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericTablePropertiesUpdate {
+    pub table: LoadedGenericTable,
+    pub etag: String,
+    pub updated: Vec<String>,
+    pub removed: Vec<String>,
+    pub missing: Vec<String>,
+    pub properties: BTreeMap<String, String>,
+}
+
+/// Parsed `_catalog/tables/<ns>/<table>.json` pointer before loading external Iceberg metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogTablePointer {
+    Iceberg(TablePointer),
+    Generic(GenericTablePointer),
+}
+
+impl CatalogTablePointer {
+    /// Table format string (`"iceberg"` or non-Iceberg format name).
+    pub fn format(&self) -> &str {
+        match self {
+            Self::Iceberg(p) => &p.format,
+            Self::Generic(p) => &p.format,
+        }
+    }
+
+    /// Table UUID recorded in the pointer.
+    pub fn table_uuid(&self) -> &str {
+        match self {
+            Self::Iceberg(p) => &p.table_uuid,
+            Self::Generic(p) => &p.table_uuid,
+        }
+    }
+
+    /// Whether this pointer references an Apache Iceberg table.
+    pub fn is_iceberg(&self) -> bool {
+        matches!(self, Self::Iceberg(_))
+    }
+}
+
+/// Format-general loaded catalog table entry (either full Iceberg table state or a generic
+/// non-Iceberg table pointer).
+#[derive(Debug, Clone)]
+pub enum CatalogTableEntry {
+    Iceberg(LoadedTable),
+    Generic(LoadedGenericTable),
+}
+
+impl CatalogTableEntry {
+    /// Qualified table identifier.
+    pub fn ident(&self) -> &TableIdent {
+        match self {
+            Self::Iceberg(t) => &t.ident,
+            Self::Generic(t) => &t.ident,
+        }
+    }
+
+    /// Concurrency token (ETag or local version/hash token) of the table pointer.
+    pub fn etag(&self) -> &str {
+        match self {
+            Self::Iceberg(t) => &t.etag,
+            Self::Generic(t) => &t.etag,
+        }
+    }
+
+    /// Format identifier (`"iceberg"`, `"parquet"`, `"goose"`, `"csv"`, etc.).
+    pub fn format(&self) -> &str {
+        match self {
+            Self::Iceberg(t) => &t.pointer.format,
+            Self::Generic(t) => &t.pointer.format,
+        }
+    }
+
+    /// Table UUID.
+    pub fn table_uuid(&self) -> &str {
+        match self {
+            Self::Iceberg(t) => &t.pointer.table_uuid,
+            Self::Generic(t) => &t.pointer.table_uuid,
+        }
+    }
+
+    /// Root data/table storage location.
+    pub fn location(&self) -> Result<String> {
+        match self {
+            Self::Iceberg(t) => extract_table_location(&t.metadata),
+            Self::Generic(t) => Ok(t.pointer.location.clone()),
+        }
+    }
+
+    /// Effective string table properties.
+    pub fn properties(&self) -> BTreeMap<String, String> {
+        match self {
+            Self::Iceberg(t) => table_properties(&t.metadata),
+            Self::Generic(t) => t.pointer.properties.clone(),
+        }
+    }
+
+    /// Owning manager recorded in `goose.managed_by`, if present and non-empty.
+    pub fn managed_by(&self) -> Option<String> {
+        self.properties()
+            .get(MANAGED_BY_PROPERTY)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Return `true` if this entry is an Apache Iceberg table.
+    pub fn is_iceberg(&self) -> bool {
+        matches!(self, Self::Iceberg(_))
+    }
+
+    /// Borrow the underlying [`LoadedTable`] if this entry is an Iceberg table.
+    pub fn as_iceberg(&self) -> Option<&LoadedTable> {
+        match self {
+            Self::Iceberg(t) => Some(t),
+            Self::Generic(_) => None,
+        }
+    }
+
+    /// Borrow the underlying [`LoadedGenericTable`] if this entry is a generic non-Iceberg table.
+    pub fn as_generic(&self) -> Option<&LoadedGenericTable> {
+        match self {
+            Self::Iceberg(_) => None,
+            Self::Generic(t) => Some(t),
+        }
+    }
 }
 
 /// Loaded table state returned by [`S3CasCatalog::load_table`] and [`S3CasCatalog::rename_table`].
@@ -383,6 +650,57 @@ impl S3CasCatalog {
         &self.store
     }
 
+    /// Load and validate `_catalog/catalog_meta.json` if present on the object store.
+    ///
+    /// Returns `Ok(None)` when the catalog marker has not been written yet, and
+    /// fails closed with [`S3CasError::CorruptPointer`] if `format_version > 1`
+    /// or the marker JSON is malformed.
+    pub fn load_catalog_meta(&self) -> Result<Option<CatalogMeta>> {
+        let path = self.catalog_meta_path();
+        match self.store.get_with_etag(&path) {
+            Ok(Some(obj)) => Ok(Some(parse_catalog_meta(&path, &obj.bytes)?)),
+            Ok(None) => Ok(None),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<S3CasError>(),
+                    Some(S3CasError::NotFound(_))
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Ensure `_catalog/catalog_meta.json` (`{"engine": "goose-cas-catalog", "format_version": 1}`)
+    /// exists and carries a supported `format_version`.
+    ///
+    /// Writes the marker idempotently via `put_if_not_exists` when missing, accepts an
+    /// existing `format_version == 1` marker cleanly, and rejects `format_version > 1`.
+    pub fn ensure_catalog_meta(&self) -> Result<CatalogMeta> {
+        if let Some(existing) = self.load_catalog_meta()? {
+            return Ok(existing);
+        }
+        let path = self.catalog_meta_path();
+        let meta = CatalogMeta::default();
+        let bytes = serde_json::to_vec(&meta)?;
+        match self.store.put_if_not_exists(&path, &bytes) {
+            Ok(ConditionalWrite::Written { .. }) => Ok(meta),
+            Ok(ConditionalWrite::PreconditionFailed) => {
+                self.load_catalog_meta()?.ok_or_else(|| {
+                    S3CasError::Operation("catalog_meta.json disappeared after conflict".into())
+                        .into()
+                })
+            }
+            Err(err) => Err(err.context(DurabilityUncertain)),
+        }
+    }
+
+    fn check_catalog_meta_if_present(&self) -> Result<()> {
+        let _ = self.load_catalog_meta()?;
+        Ok(())
+    }
+
     /// Compute a unique immutable default table data/metadata root under the warehouse.
     ///
     /// Each table root carries a fresh UUID so renaming a table and later creating and
@@ -413,6 +731,7 @@ impl S3CasCatalog {
         {
             return Err(S3CasError::NamespaceNotFound(parent).into());
         }
+        self.ensure_catalog_meta()?;
         let path = self.namespace_marker_path(namespace);
         let record = NamespaceRecord {
             format_version: NAMESPACE_FORMAT_VERSION,
@@ -615,6 +934,7 @@ impl S3CasCatalog {
         if self.view_exists(ident)? {
             return Err(CatalogError::AlreadyExists(ident.to_string()).into());
         }
+        self.ensure_catalog_meta()?;
         let table_location = extract_table_location(metadata)?;
         let table_uuid = extract_table_uuid(metadata)?;
         validate_transition_with_options(
@@ -629,6 +949,7 @@ impl S3CasCatalog {
 
         let pointer = TablePointer {
             format_version: POINTER_FORMAT_VERSION,
+            format: default_iceberg_format(),
             table_uuid,
             metadata_version: 1,
             metadata_location: metadata_location.clone(),
@@ -661,6 +982,573 @@ impl S3CasCatalog {
             pointer,
             metadata: metadata.clone(),
         })
+    }
+
+    /// Load a parsed table pointer (Iceberg or generic format) and its ETag without fetching
+    /// external Iceberg metadata.
+    pub fn load_table_pointer(&self, ident: &TableIdent) -> Result<(String, CatalogTablePointer)> {
+        validate_ident(ident)?;
+        self.check_catalog_meta_if_present()?;
+        let pointer_path = self.table_pointer_path(ident);
+        let obj = self
+            .store
+            .get_with_etag(&pointer_path)?
+            .ok_or_else(|| S3CasError::TableNotFound(ident.clone()))?;
+        let pointer = parse_catalog_table_pointer(&pointer_path, &obj.bytes)?;
+        Ok((obj.etag, pointer))
+    }
+
+    /// Load a format-general catalog table entry (resolving Iceberg metadata when
+    /// `format == "iceberg"` or returning the generic pointer for non-Iceberg formats).
+    pub fn load_table_entry(&self, ident: &TableIdent) -> Result<CatalogTableEntry> {
+        let (etag, pointer) = self.load_table_pointer(ident)?;
+        let pointer_path = self.table_pointer_path(ident);
+        match pointer {
+            CatalogTablePointer::Iceberg(pointer) => {
+                let raw_metadata = self.store.get(&pointer.metadata_location)?;
+                let metadata = TableMetadata::parse(&raw_metadata)?;
+                let metadata_uuid = extract_table_uuid(&metadata)?;
+                if metadata_uuid != pointer.table_uuid {
+                    return Err(S3CasError::CorruptPointer {
+                        path: pointer_path,
+                        detail: format!(
+                            "table-uuid mismatch: pointer has {}, metadata has {}",
+                            pointer.table_uuid, metadata_uuid
+                        ),
+                    }
+                    .into());
+                }
+                Ok(CatalogTableEntry::Iceberg(LoadedTable {
+                    ident: ident.clone(),
+                    etag,
+                    pointer,
+                    metadata,
+                    raw_metadata,
+                }))
+            }
+            CatalogTablePointer::Generic(pointer) => {
+                Ok(CatalogTableEntry::Generic(LoadedGenericTable {
+                    ident: ident.clone(),
+                    etag,
+                    pointer,
+                }))
+            }
+        }
+    }
+
+    /// List and load all table entries (both Iceberg and generic formats) directly under
+    /// `namespace`, sorted by [`TableIdent`].
+    pub fn list_table_entries(&self, namespace: &Namespace) -> Result<Vec<CatalogTableEntry>> {
+        self.check_catalog_meta_if_present()?;
+        let idents = self.list_tables(namespace)?;
+        let mut entries = Vec::with_capacity(idents.len());
+        for ident in idents {
+            match self.load_table_entry(&ident) {
+                Ok(entry) => entries.push(entry),
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<S3CasError>(),
+                        Some(S3CasError::TableNotFound(_))
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Atomically create a non-Iceberg generic table pointer with `If-None-Match: *`,
+    /// enforcing the `goose.managed_by` ownership fence using [`WriteOrigin::Adhoc`].
+    pub fn create_generic_table(
+        &self,
+        ident: &TableIdent,
+        pointer: &GenericTablePointer,
+    ) -> Result<LoadedGenericTable> {
+        self.create_generic_table_with_options(ident, pointer, &CommitOptions::default())
+    }
+
+    /// Atomically create a non-Iceberg generic table pointer with an explicit [`WriteOrigin`].
+    pub fn create_generic_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        pointer: &GenericTablePointer,
+        origin: &WriteOrigin,
+    ) -> Result<LoadedGenericTable> {
+        self.create_generic_table_with_options(
+            ident,
+            pointer,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Atomically create a non-Iceberg generic table pointer with explicit [`CommitOptions`].
+    pub fn create_generic_table_with_options(
+        &self,
+        ident: &TableIdent,
+        pointer: &GenericTablePointer,
+        options: &CommitOptions,
+    ) -> Result<LoadedGenericTable> {
+        validate_ident(ident)?;
+        let pointer = pointer.normalized()?;
+        check_managed_write(
+            &ident.to_string(),
+            &pointer.properties,
+            &options.write_origin,
+        )?;
+        if !self.namespace_exists(&ident.namespace)? {
+            return Err(S3CasError::NamespaceNotFound(ident.namespace.clone()).into());
+        }
+        if self.view_exists(ident)? {
+            return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+        }
+        self.ensure_catalog_meta()?;
+
+        let pointer_path = self.table_pointer_path(ident);
+        let pointer_bytes = serde_json::to_vec(&pointer)?;
+        let etag = match self.store.put_if_not_exists(&pointer_path, &pointer_bytes) {
+            Ok(ConditionalWrite::Written { etag }) => etag,
+            Ok(ConditionalWrite::PreconditionFailed) => {
+                return Err(S3CasError::TableAlreadyExists(ident.clone()).into());
+            }
+            Err(err) => return Err(err.context(DurabilityUncertain)),
+        };
+        if self.view_exists(ident)? {
+            let _ = self.store.delete_if_match(&pointer_path, &etag);
+            return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+        }
+        Ok(LoadedGenericTable {
+            ident: ident.clone(),
+            etag,
+            pointer,
+        })
+    }
+
+    /// Load a non-Iceberg generic table pointer together with its current ETag.
+    pub fn load_generic_table(&self, ident: &TableIdent) -> Result<LoadedGenericTable> {
+        validate_ident(ident)?;
+        self.check_catalog_meta_if_present()?;
+        let pointer_path = self.table_pointer_path(ident);
+        let obj = self
+            .store
+            .get_with_etag(&pointer_path)?
+            .ok_or_else(|| S3CasError::TableNotFound(ident.clone()))?;
+        let pointer = parse_generic_table_pointer(&pointer_path, &obj.bytes)?;
+        Ok(LoadedGenericTable {
+            ident: ident.clone(),
+            etag: obj.etag,
+            pointer,
+        })
+    }
+
+    /// Atomically replace a generic table pointer using `If-Match: expected_etag`,
+    /// enforcing `goose.managed_by` with [`WriteOrigin::Adhoc`].
+    pub fn replace_generic_table(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        next: &GenericTablePointer,
+    ) -> Result<LoadedGenericTable> {
+        self.replace_generic_table_with_options(
+            ident,
+            expected_etag,
+            next,
+            &CommitOptions::default(),
+        )
+    }
+
+    /// Atomically replace a generic table pointer using `If-Match: expected_etag` and an
+    /// explicit [`WriteOrigin`].
+    pub fn replace_generic_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        next: &GenericTablePointer,
+        origin: &WriteOrigin,
+    ) -> Result<LoadedGenericTable> {
+        self.replace_generic_table_with_options(
+            ident,
+            expected_etag,
+            next,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Atomically replace a generic table pointer using `If-Match: expected_etag` and
+    /// explicit [`CommitOptions`].
+    pub fn replace_generic_table_with_options(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        next: &GenericTablePointer,
+        options: &CommitOptions,
+    ) -> Result<LoadedGenericTable> {
+        validate_ident(ident)?;
+        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+        let next = next.normalized()?;
+        let loaded = self.load_generic_table(ident)?;
+        check_managed_write(
+            &ident.to_string(),
+            &loaded.pointer.properties,
+            &options.write_origin,
+        )?;
+        check_managed_write(&ident.to_string(), &next.properties, &options.write_origin)?;
+        if loaded.etag != expected_etag {
+            return Err(S3CasError::CommitConflict {
+                table: ident.clone(),
+                expected_etag: Some(expected_etag.to_owned()),
+            }
+            .into());
+        }
+
+        let pointer_path = self.table_pointer_path(ident);
+        let pointer_bytes = serde_json::to_vec(&next)?;
+        match self
+            .store
+            .put_if_match(&pointer_path, expected_etag, &pointer_bytes)
+        {
+            Ok(ConditionalWrite::Written { etag }) => Ok(LoadedGenericTable {
+                ident: ident.clone(),
+                etag,
+                pointer: next,
+            }),
+            Ok(ConditionalWrite::PreconditionFailed) => Err(S3CasError::CommitConflict {
+                table: ident.clone(),
+                expected_etag: Some(expected_etag.to_owned()),
+            }
+            .into()),
+            Err(err) => Err(err.context(DurabilityUncertain)),
+        }
+    }
+
+    /// Atomically update properties on a generic table pointer using `If-Match` (against
+    /// `expected_etag` when `Some`, or the loaded ETag when `None`), enforcing
+    /// `goose.managed_by` with [`WriteOrigin::Adhoc`].
+    pub fn update_generic_table_properties(
+        &self,
+        ident: &TableIdent,
+        expected_etag: Option<&str>,
+        updates: BTreeMap<String, String>,
+        removals: &[String],
+    ) -> Result<GenericTablePropertiesUpdate> {
+        self.update_generic_table_properties_with_options(
+            ident,
+            expected_etag,
+            updates,
+            removals,
+            &CommitOptions::default(),
+        )
+    }
+
+    /// Atomically update properties on a generic table pointer with an explicit [`WriteOrigin`].
+    pub fn update_generic_table_properties_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: Option<&str>,
+        updates: BTreeMap<String, String>,
+        removals: &[String],
+        origin: &WriteOrigin,
+    ) -> Result<GenericTablePropertiesUpdate> {
+        self.update_generic_table_properties_with_options(
+            ident,
+            expected_etag,
+            updates,
+            removals,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Atomically update properties on a generic table pointer with explicit [`CommitOptions`].
+    pub fn update_generic_table_properties_with_options(
+        &self,
+        ident: &TableIdent,
+        expected_etag: Option<&str>,
+        updates: BTreeMap<String, String>,
+        removals: &[String],
+        options: &CommitOptions,
+    ) -> Result<GenericTablePropertiesUpdate> {
+        validate_ident(ident)?;
+        if let Some(tag) = expected_etag {
+            ensure!(!tag.is_empty(), "expected ETag cannot be empty");
+        }
+        for key in removals {
+            ensure!(
+                !updates.contains_key(key),
+                "table property '{key}' cannot appear in both updates and removals"
+            );
+        }
+        let loaded = self.load_generic_table(ident)?;
+        check_managed_write(
+            &ident.to_string(),
+            &loaded.pointer.properties,
+            &options.write_origin,
+        )?;
+
+        let mut next_props = loaded.pointer.properties.clone();
+        let mut updated = Vec::new();
+        let mut removed = Vec::new();
+        let mut missing = Vec::new();
+        for key in removals {
+            if next_props.remove(key).is_some() {
+                removed.push(key.clone());
+            } else {
+                missing.push(key.clone());
+            }
+        }
+        for (key, value) in updates {
+            next_props.insert(key.clone(), value);
+            updated.push(key);
+        }
+        check_managed_write(&ident.to_string(), &next_props, &options.write_origin)?;
+
+        let target_etag = match expected_etag {
+            Some(expected) => {
+                if loaded.etag != expected {
+                    return Err(S3CasError::CommitConflict {
+                        table: ident.clone(),
+                        expected_etag: Some(expected.to_owned()),
+                    }
+                    .into());
+                }
+                expected
+            }
+            None => loaded.etag.as_str(),
+        };
+
+        let mut next_pointer = loaded.pointer;
+        next_pointer.properties = next_props.clone();
+        let pointer_path = self.table_pointer_path(ident);
+        let pointer_bytes = serde_json::to_vec(&next_pointer)?;
+        let etag = match self
+            .store
+            .put_if_match(&pointer_path, target_etag, &pointer_bytes)
+        {
+            Ok(ConditionalWrite::Written { etag }) => etag,
+            Ok(ConditionalWrite::PreconditionFailed) => {
+                return Err(S3CasError::CommitConflict {
+                    table: ident.clone(),
+                    expected_etag: Some(target_etag.to_owned()),
+                }
+                .into());
+            }
+            Err(err) => return Err(err.context(DurabilityUncertain)),
+        };
+        let table = LoadedGenericTable {
+            ident: ident.clone(),
+            etag: etag.clone(),
+            pointer: next_pointer,
+        };
+        Ok(GenericTablePropertiesUpdate {
+            table,
+            etag,
+            updated,
+            removed,
+            missing,
+            properties: next_props,
+        })
+    }
+
+    /// Rename a generic table pointer from `from` to `to`, enforcing `goose.managed_by` with
+    /// [`WriteOrigin::Adhoc`].
+    pub fn rename_generic_table(
+        &self,
+        from: &TableIdent,
+        to: &TableIdent,
+    ) -> Result<LoadedGenericTable> {
+        self.rename_generic_table_with_options(from, to, &CommitOptions::default())
+    }
+
+    /// Rename a generic table pointer from `from` to `to` with an explicit [`WriteOrigin`].
+    pub fn rename_generic_table_with_origin(
+        &self,
+        from: &TableIdent,
+        to: &TableIdent,
+        origin: &WriteOrigin,
+    ) -> Result<LoadedGenericTable> {
+        self.rename_generic_table_with_options(
+            from,
+            to,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Rename a generic table pointer from `from` to `to` with explicit [`CommitOptions`].
+    pub fn rename_generic_table_with_options(
+        &self,
+        from: &TableIdent,
+        to: &TableIdent,
+        options: &CommitOptions,
+    ) -> Result<LoadedGenericTable> {
+        validate_ident(from)?;
+        validate_ident(to)?;
+        if from == to {
+            let src = self.load_generic_table(from)?;
+            check_managed_write(
+                &from.to_string(),
+                &src.pointer.properties,
+                &options.write_origin,
+            )?;
+            return Ok(src);
+        }
+        if !self.namespace_exists(&to.namespace)? {
+            return Err(S3CasError::NamespaceNotFound(to.namespace.clone()).into());
+        }
+        if self.view_exists(to)? {
+            return Err(CatalogError::AlreadyExists(to.to_string()).into());
+        }
+
+        let from_path = self.table_pointer_path(from);
+        let to_path = self.table_pointer_path(to);
+        let src = self.load_generic_table(from)?;
+        check_managed_write(
+            &from.to_string(),
+            &src.pointer.properties,
+            &options.write_origin,
+        )?;
+        let pointer_bytes = serde_json::to_vec(&src.pointer)?;
+
+        let dst_etag = match self.store.put_if_not_exists(&to_path, &pointer_bytes) {
+            Ok(ConditionalWrite::Written { etag }) => etag,
+            Ok(ConditionalWrite::PreconditionFailed) => {
+                return Err(S3CasError::TableAlreadyExists(to.clone()).into());
+            }
+            Err(err) => return Err(err.context(DurabilityUncertain)),
+        };
+
+        if self.view_exists(to)? {
+            let _ = self.store.delete_if_match(&to_path, &dst_etag);
+            return Err(CatalogError::AlreadyExists(to.to_string()).into());
+        }
+
+        match self.store.delete_if_match(&from_path, &src.etag) {
+            Ok(ConditionalWrite::Written { .. }) => {}
+            Ok(ConditionalWrite::PreconditionFailed) => {
+                let _ = self.store.delete_if_match(&to_path, &dst_etag);
+                return Err(S3CasError::CommitConflict {
+                    table: from.clone(),
+                    expected_etag: Some(src.etag),
+                }
+                .into());
+            }
+            Err(err) => return Err(err.context(DurabilityUncertain)),
+        }
+
+        Ok(LoadedGenericTable {
+            ident: to.clone(),
+            etag: dst_etag,
+            pointer: src.pointer,
+        })
+    }
+
+    /// Drop a non-Iceberg generic table pointer and, when `purge` is `true`, delete objects
+    /// at/under its recorded location after conditional pointer deletion.
+    pub fn drop_generic_table(&self, ident: &TableIdent, purge: bool) -> Result<()> {
+        self.drop_generic_table_with_options(ident, None, purge, &CommitOptions::default())
+    }
+
+    /// Drop a non-Iceberg generic table pointer with an explicit [`WriteOrigin`].
+    pub fn drop_generic_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        purge: bool,
+        origin: &WriteOrigin,
+    ) -> Result<()> {
+        self.drop_generic_table_with_options(
+            ident,
+            None,
+            purge,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Drop a non-Iceberg generic table pointer only if its ETag matches `expected_etag`.
+    pub fn drop_generic_table_if_match(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        purge: bool,
+    ) -> Result<()> {
+        self.drop_generic_table_with_options(
+            ident,
+            Some(expected_etag),
+            purge,
+            &CommitOptions::default(),
+        )
+    }
+
+    /// Drop a non-Iceberg generic table pointer only if its ETag matches `expected_etag`,
+    /// enforcing `goose.managed_by` with an explicit [`WriteOrigin`].
+    pub fn drop_generic_table_if_match_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        purge: bool,
+        origin: &WriteOrigin,
+    ) -> Result<()> {
+        self.drop_generic_table_with_options(
+            ident,
+            Some(expected_etag),
+            purge,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Drop a non-Iceberg generic table pointer with optional `expected_etag` CAS and explicit
+    /// [`CommitOptions`].
+    pub fn drop_generic_table_with_options(
+        &self,
+        ident: &TableIdent,
+        expected_etag: Option<&str>,
+        purge: bool,
+        options: &CommitOptions,
+    ) -> Result<()> {
+        validate_ident(ident)?;
+        if let Some(tag) = expected_etag {
+            ensure!(!tag.is_empty(), "expected ETag cannot be empty");
+        }
+        let loaded = self.load_generic_table(ident)?;
+        check_managed_write(
+            &ident.to_string(),
+            &loaded.pointer.properties,
+            &options.write_origin,
+        )?;
+        let target_etag = match expected_etag {
+            Some(expected) => {
+                if loaded.etag != expected {
+                    return Err(S3CasError::CommitConflict {
+                        table: ident.clone(),
+                        expected_etag: Some(expected.to_owned()),
+                    }
+                    .into());
+                }
+                expected
+            }
+            None => loaded.etag.as_str(),
+        };
+
+        let purge_target = if purge {
+            let table_location = normalize_table_location(&loaded.pointer.location)?;
+            self.validate_purge_location(&table_location)?;
+            Some(table_location)
+        } else {
+            None
+        };
+
+        let pointer_path = self.table_pointer_path(ident);
+        match self.store.delete_if_match(&pointer_path, target_etag) {
+            Ok(ConditionalWrite::Written { .. }) => {}
+            Ok(ConditionalWrite::PreconditionFailed) => {
+                return Err(S3CasError::CommitConflict {
+                    table: ident.clone(),
+                    expected_etag: Some(target_etag.to_owned()),
+                }
+                .into());
+            }
+            Err(err) => return Err(err.context(DurabilityUncertain)),
+        }
+
+        if let Some(table_location) = purge_target {
+            self.purge_location_objects(&table_location)?;
+        }
+        Ok(())
     }
 
     /// Load a table pointer (with its current ETag) and its referenced Iceberg metadata.
@@ -856,6 +1744,7 @@ impl S3CasCatalog {
 
         let pointer = TablePointer {
             format_version: POINTER_FORMAT_VERSION,
+            format: default_iceberg_format(),
             table_uuid: next_uuid,
             metadata_version: next_version,
             metadata_location: metadata_location.clone(),
@@ -929,22 +1818,33 @@ impl S3CasCatalog {
             .store
             .get_with_etag(&pointer_path)?
             .ok_or_else(|| S3CasError::TableNotFound(ident.clone()))?;
-        let pointer = parse_table_pointer(&pointer_path, &obj.bytes)?;
-        let raw = self.store.get(&pointer.metadata_location)?;
-        let metadata = TableMetadata::parse(&raw)?;
-        check_managed_table_write(&ident.to_string(), &metadata, &options.write_origin)?;
-
-        let purge_prefix = if purge {
-            let table_location = extract_table_location(&metadata)?;
-            let catalog_root = self.catalog_root();
-            ensure!(
-                table_location != self.warehouse
-                    && !catalog_root.starts_with(&format!("{table_location}/")),
-                "refusing to purge table location overlapping catalog metadata"
-            );
-            Some(format!("{table_location}/"))
-        } else {
-            None
+        let purge_target = match parse_catalog_table_pointer(&pointer_path, &obj.bytes)? {
+            CatalogTablePointer::Iceberg(pointer) => {
+                let raw = self.store.get(&pointer.metadata_location)?;
+                let metadata = TableMetadata::parse(&raw)?;
+                check_managed_table_write(&ident.to_string(), &metadata, &options.write_origin)?;
+                if purge {
+                    let table_location = extract_table_location(&metadata)?;
+                    self.validate_purge_location(&table_location)?;
+                    Some((table_location, false))
+                } else {
+                    None
+                }
+            }
+            CatalogTablePointer::Generic(pointer) => {
+                check_managed_write(
+                    &ident.to_string(),
+                    &pointer.properties,
+                    &options.write_origin,
+                )?;
+                if purge {
+                    let table_location = normalize_table_location(&pointer.location)?;
+                    self.validate_purge_location(&table_location)?;
+                    Some((table_location, true))
+                } else {
+                    None
+                }
+            }
         };
 
         match self.store.delete_if_match(&pointer_path, &obj.etag) {
@@ -959,10 +1859,15 @@ impl S3CasCatalog {
             Err(err) => return Err(err.context(DurabilityUncertain)),
         }
 
-        if let Some(prefix) = purge_prefix {
-            let to_delete = self.store.list_prefix(&prefix)?;
-            if !to_delete.is_empty() {
-                let _ = self.store.delete_many(&to_delete);
+        if let Some((table_location, include_exact_object)) = purge_target {
+            if include_exact_object {
+                self.purge_location_objects(&table_location)?;
+            } else {
+                let prefix = format!("{table_location}/");
+                let to_delete = self.store.list_prefix(&prefix)?;
+                if !to_delete.is_empty() {
+                    let _ = self.store.delete_many(&to_delete);
+                }
             }
         }
         Ok(())
@@ -1098,6 +2003,7 @@ impl S3CasCatalog {
         if self.table_exists(ident)? {
             return Err(CatalogError::AlreadyExists(ident.to_string()).into());
         }
+        self.ensure_catalog_meta()?;
         let location = match request.location {
             Some(loc) => normalize_warehouse(&loc)?,
             None => self.default_view_location(ident)?,
@@ -1342,6 +2248,32 @@ impl S3CasCatalog {
         format!("{}/{CATALOG_DIR}", self.warehouse)
     }
 
+    fn catalog_meta_path(&self) -> String {
+        format!("{}/{CATALOG_META_FILE}", self.catalog_root())
+    }
+
+    fn validate_purge_location(&self, table_location: &str) -> Result<()> {
+        let catalog_root = self.catalog_root();
+        ensure!(
+            table_location != self.warehouse
+                && table_location != catalog_root
+                && !catalog_root.starts_with(&format!("{table_location}/"))
+                && !table_location.starts_with(&format!("{catalog_root}/")),
+            "refusing to purge table location overlapping catalog metadata"
+        );
+        Ok(())
+    }
+
+    fn purge_location_objects(&self, table_location: &str) -> Result<()> {
+        let _ = self.store.delete(table_location);
+        let prefix = format!("{table_location}/");
+        let to_delete = self.store.list_prefix(&prefix)?;
+        if !to_delete.is_empty() {
+            let _ = self.store.delete_many(&to_delete);
+        }
+        Ok(())
+    }
+
     fn namespaces_root(&self) -> String {
         format!("{}/{CATALOG_DIR}/namespaces", self.warehouse)
     }
@@ -1480,9 +2412,11 @@ impl S3CasTableHandle {
                     return Err(CatalogError::AlreadyExists(self.ident.to_string()).into());
                 }
                 check_managed_table_write(&self.table_name(), &next, origin)?;
+                self.catalog.ensure_catalog_meta()?;
                 let metadata_location = self.catalog.stage_metadata(&self.location, 1, metadata)?;
                 let pointer = TablePointer {
                     format_version: POINTER_FORMAT_VERSION,
+                    format: default_iceberg_format(),
                     table_uuid: next_uuid,
                     metadata_version: 1,
                     metadata_location: metadata_location.clone(),
@@ -1674,7 +2608,56 @@ pub(crate) fn decode_segment(encoded: &str, path: &str) -> Result<String> {
         })
 }
 
-fn parse_namespace_record(
+pub(crate) fn normalize_table_location(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.trim().is_empty() && !raw.contains('\0'),
+        "invalid table location"
+    );
+    if raw == "/" || raw.ends_with(":///") {
+        return Ok(raw.to_owned());
+    }
+    let trimmed = raw.trim_end_matches('/');
+    ensure!(
+        !trimmed.is_empty() && !trimmed.ends_with(':'),
+        "invalid table location"
+    );
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn parse_catalog_meta(path: &str, bytes: &[u8]) -> Result<CatalogMeta> {
+    let meta: CatalogMeta =
+        serde_json::from_slice(bytes).map_err(|err| S3CasError::CorruptPointer {
+            path: path.to_owned(),
+            detail: format!("invalid catalog_meta.json: {err}"),
+        })?;
+    if meta.format_version > CATALOG_META_FORMAT_VERSION {
+        return Err(S3CasError::CorruptPointer {
+            path: path.to_owned(),
+            detail: format!(
+                "unsupported catalog format version {} (supported format_version: {})",
+                meta.format_version, CATALOG_META_FORMAT_VERSION
+            ),
+        }
+        .into());
+    }
+    if meta.format_version == 0 {
+        return Err(S3CasError::CorruptPointer {
+            path: path.to_owned(),
+            detail: "invalid catalog format version 0 (expected 1)".into(),
+        }
+        .into());
+    }
+    if meta.engine.trim().is_empty() {
+        return Err(S3CasError::CorruptPointer {
+            path: path.to_owned(),
+            detail: "catalog_meta.json engine cannot be empty".into(),
+        }
+        .into());
+    }
+    Ok(meta)
+}
+
+pub(crate) fn parse_namespace_record(
     path: &str,
     expected: &Namespace,
     bytes: &[u8],
@@ -1708,36 +2691,127 @@ fn parse_namespace_record(
     Ok(record)
 }
 
-fn parse_table_pointer(path: &str, bytes: &[u8]) -> Result<TablePointer> {
-    let pointer: TablePointer =
+pub(crate) fn parse_catalog_table_pointer(path: &str, bytes: &[u8]) -> Result<CatalogTablePointer> {
+    let raw: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|err| S3CasError::CorruptPointer {
             path: path.to_owned(),
             detail: format!("invalid table pointer JSON: {err}"),
         })?;
-    if pointer.format_version != POINTER_FORMAT_VERSION {
+    let Some(obj) = raw.as_object() else {
         return Err(S3CasError::CorruptPointer {
             path: path.to_owned(),
-            detail: format!(
-                "unsupported table pointer format_version {}",
-                pointer.format_version
-            ),
+            detail: "table pointer must be a JSON object".into(),
+        }
+        .into());
+    };
+    let Some(format_version) = obj
+        .get("format_version")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return Err(S3CasError::CorruptPointer {
+            path: path.to_owned(),
+            detail: "table pointer missing numeric format_version".into(),
+        }
+        .into());
+    };
+    if format_version != u64::from(POINTER_FORMAT_VERSION) {
+        return Err(S3CasError::CorruptPointer {
+            path: path.to_owned(),
+            detail: format!("unsupported table pointer format_version {format_version}"),
         }
         .into());
     }
-    if pointer.metadata_version == 0
-        || pointer.table_uuid.is_empty()
-        || pointer.metadata_location.is_empty()
-    {
-        return Err(S3CasError::CorruptPointer {
-            path: path.to_owned(),
-            detail: "table pointer missing required fields".into(),
+    let format = match obj.get("format") {
+        None => ICEBERG_TABLE_FORMAT,
+        Some(val) => {
+            let Some(fmt_str) = val.as_str() else {
+                return Err(S3CasError::CorruptPointer {
+                    path: path.to_owned(),
+                    detail: "table pointer 'format' must be a string".into(),
+                }
+                .into());
+            };
+            if fmt_str.is_empty() || fmt_str.trim() != fmt_str || fmt_str.contains('\0') {
+                return Err(S3CasError::CorruptPointer {
+                    path: path.to_owned(),
+                    detail: "table pointer 'format' cannot be empty, padded with whitespace, or contain NUL".into(),
+                }
+                .into());
+            }
+            fmt_str
         }
-        .into());
+    };
+
+    if format == ICEBERG_TABLE_FORMAT {
+        let pointer: TablePointer =
+            serde_json::from_value(raw).map_err(|err| S3CasError::CorruptPointer {
+                path: path.to_owned(),
+                detail: format!("invalid Iceberg table pointer JSON: {err}"),
+            })?;
+        if pointer.metadata_version == 0
+            || pointer.table_uuid.trim().is_empty()
+            || pointer.metadata_location.trim().is_empty()
+        {
+            return Err(S3CasError::CorruptPointer {
+                path: path.to_owned(),
+                detail: "table pointer missing required fields".into(),
+            }
+            .into());
+        }
+        Ok(CatalogTablePointer::Iceberg(pointer))
+    } else if format.eq_ignore_ascii_case(ICEBERG_TABLE_FORMAT) {
+        Err(S3CasError::CorruptPointer {
+            path: path.to_owned(),
+            detail: format!("invalid Iceberg pointer format casing '{format}'; expected 'iceberg'"),
+        }
+        .into())
+    } else {
+        let mut pointer: GenericTablePointer =
+            serde_json::from_value(raw).map_err(|err| S3CasError::CorruptPointer {
+                path: path.to_owned(),
+                detail: format!("invalid generic table pointer JSON: {err}"),
+            })?;
+        if pointer.table_uuid.trim().is_empty()
+            || pointer.table_uuid.contains('\0')
+            || pointer.location.trim().is_empty()
+            || pointer.location.contains('\0')
+        {
+            return Err(S3CasError::CorruptPointer {
+                path: path.to_owned(),
+                detail: "generic table pointer missing required fields".into(),
+            }
+            .into());
+        }
+        pointer.location = normalize_table_location(&pointer.location).map_err(|err| {
+            S3CasError::CorruptPointer {
+                path: path.to_owned(),
+                detail: format!("{err:#}"),
+            }
+        })?;
+        Ok(CatalogTablePointer::Generic(pointer))
     }
-    Ok(pointer)
 }
 
-fn extract_table_location(metadata: &TableMetadata) -> Result<String> {
+fn parse_table_pointer(path: &str, bytes: &[u8]) -> Result<TablePointer> {
+    match parse_catalog_table_pointer(path, bytes)? {
+        CatalogTablePointer::Iceberg(pointer) => Ok(pointer),
+        CatalogTablePointer::Generic(pointer) => bail!(
+            "table pointer at {path} has non-Iceberg format '{}'; use load_table_entry or load_generic_table",
+            pointer.format
+        ),
+    }
+}
+
+pub(crate) fn parse_generic_table_pointer(path: &str, bytes: &[u8]) -> Result<GenericTablePointer> {
+    match parse_catalog_table_pointer(path, bytes)? {
+        CatalogTablePointer::Generic(pointer) => Ok(pointer),
+        CatalogTablePointer::Iceberg(_) => bail!(
+            "table pointer at {path} has format 'iceberg'; use load_table or load_table_entry"
+        ),
+    }
+}
+
+pub(crate) fn extract_table_location(metadata: &TableMetadata) -> Result<String> {
     let loc = metadata.json()["location"]
         .as_str()
         .context("table metadata missing location")?
@@ -1746,7 +2820,7 @@ fn extract_table_location(metadata: &TableMetadata) -> Result<String> {
     Ok(loc.to_owned())
 }
 
-fn extract_table_uuid(metadata: &TableMetadata) -> Result<String> {
+pub(crate) fn extract_table_uuid(metadata: &TableMetadata) -> Result<String> {
     let uuid = metadata.json()["table-uuid"]
         .as_str()
         .context("table metadata missing table-uuid")?;
