@@ -13,6 +13,7 @@
 // limitations under the License.
 
 // Adapted from GooseFlow (Copyright 2026 GooseFlow Developers, Apache-2.0).
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::fs::{self};
@@ -23,6 +24,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
+use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::ViewMetadata;
 use goose_iceberg_spec::location::duckdb_location;
 use goose_iceberg_spec::location::local_path;
@@ -30,17 +32,44 @@ use uuid::Uuid;
 
 use super::Catalog;
 use super::CatalogError;
+use super::CatalogMeta;
+use super::CatalogTableEntry;
+use super::CatalogTablePointer;
+use super::CommitOptions;
 use super::Conflict;
 use super::CreateViewRequest;
 use super::DurabilityUncertain;
+use super::GenericTablePointer;
+use super::GenericTablePropertiesUpdate;
+use super::LoadedGenericTable;
+use super::LoadedNamespace;
+use super::LoadedTable;
 use super::LoadedView;
 use super::Namespace;
+use super::NamespacePropertiesUpdate;
 use super::ObjectIO;
 use super::ReplaceViewRequest;
+use super::S3CasError;
 use super::TableIdent;
+use super::TablePointer;
 use super::ViewCatalog;
+use super::WriteOrigin;
+use super::check_managed_write;
+use super::default_iceberg_format;
+use super::s3_cas::CATALOG_DIR;
+use super::s3_cas::CATALOG_META_FILE;
+use super::s3_cas::NAMESPACE_FORMAT_VERSION;
+use super::s3_cas::NAMESPACE_MARKER;
+use super::s3_cas::NamespaceRecord;
+use super::s3_cas::POINTER_FORMAT_VERSION;
 use super::s3_cas::decode_segment;
 use super::s3_cas::encode_segment;
+use super::s3_cas::extract_table_uuid;
+use super::s3_cas::normalize_table_location;
+use super::s3_cas::parse_catalog_meta;
+use super::s3_cas::parse_catalog_table_pointer;
+use super::s3_cas::parse_generic_table_pointer;
+use super::s3_cas::parse_namespace_record;
 use super::s3_cas::validate_ident;
 use super::s3_cas::validate_namespace;
 
@@ -191,8 +220,49 @@ impl LocalCatalog {
         Ok(())
     }
 
+    fn catalog_root(&self) -> PathBuf {
+        self.root.join(CATALOG_DIR)
+    }
+
+    fn catalog_meta_path(&self) -> PathBuf {
+        self.catalog_root().join(CATALOG_META_FILE)
+    }
+
+    fn namespaces_root(&self) -> PathBuf {
+        self.catalog_root().join("namespaces")
+    }
+
+    fn namespace_dir(&self, namespace: &Namespace) -> PathBuf {
+        let mut dir = self.namespaces_root();
+        for level in namespace.levels() {
+            dir.push(encode_segment(level));
+        }
+        dir
+    }
+
+    fn namespace_marker_path(&self, namespace: &Namespace) -> PathBuf {
+        self.namespace_dir(namespace).join(NAMESPACE_MARKER)
+    }
+
+    fn tables_root(&self) -> PathBuf {
+        self.catalog_root().join("tables")
+    }
+
+    fn table_dir_for_namespace(&self, namespace: &Namespace) -> PathBuf {
+        let mut dir = self.tables_root();
+        for level in namespace.levels() {
+            dir.push(encode_segment(level));
+        }
+        dir
+    }
+
+    fn table_pointer_path(&self, ident: &TableIdent) -> PathBuf {
+        self.table_dir_for_namespace(&ident.namespace)
+            .join(format!("{}.json", encode_segment(&ident.name)))
+    }
+
     fn views_root(&self) -> PathBuf {
-        self.root.join("_catalog").join("views")
+        self.catalog_root().join("views")
     }
 
     fn view_dir_for_namespace(&self, namespace: &Namespace) -> PathBuf {
@@ -226,6 +296,64 @@ impl LocalCatalog {
             .open(dir.join(".view.lock"))?;
         lock.lock()?;
         Ok(lock)
+    }
+
+    fn lock_catalog(&self) -> Result<File> {
+        let dir = self.catalog_root();
+        self.ensure_dir(&dir)?;
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join(".catalog.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    /// Load and validate `<warehouse>/_catalog/catalog_meta.json` if present on disk.
+    pub fn load_catalog_meta(&self) -> Result<Option<CatalogMeta>> {
+        let path = self.catalog_meta_path();
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(parse_catalog_meta(&path.to_string_lossy(), &bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Ensure `<warehouse>/_catalog/catalog_meta.json`
+    /// (`{"engine": "goose-cas-catalog", "format_version": 1}`) exists and carries a
+    /// supported `format_version`, using atomic no-clobber file creation on the local
+    /// filesystem.
+    pub fn ensure_catalog_meta(&self) -> Result<CatalogMeta> {
+        if let Some(existing) = self.load_catalog_meta()? {
+            return Ok(existing);
+        }
+        let dir = self.catalog_root();
+        self.ensure_dir(&dir)?;
+        let path = self.catalog_meta_path();
+        let meta = CatalogMeta::default();
+        let bytes = serde_json::to_vec(&meta)?;
+        match self.install(&path, &bytes, false) {
+            Ok(()) => {
+                self.sync_directory(&path).context(DurabilityUncertain)?;
+                Ok(meta)
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<tempfile::PersistError>()
+                    .is_some_and(|e| e.error.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                self.load_catalog_meta()?.ok_or_else(|| {
+                    S3CasError::Operation("catalog_meta.json disappeared after conflict".into())
+                        .into()
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn check_catalog_meta_if_present(&self) -> Result<()> {
+        let _ = self.load_catalog_meta()?;
+        Ok(())
     }
 
     fn table_exists_for_ident(&self, ident: &TableIdent) -> Result<bool> {
@@ -350,6 +478,870 @@ impl LocalCatalog {
         Self::new(self.default_table_path(ident))
     }
 
+    /// Compute a unique default local `file:///` location for a new table under this warehouse
+    /// root.
+    pub fn default_table_location(&self, ident: &TableIdent) -> Result<String> {
+        validate_ident(ident)?;
+        let mut dir = self.root.clone();
+        for level in ident.namespace.levels() {
+            dir.push(encode_segment(level));
+        }
+        dir.push(format!(
+            "{}-{}",
+            encode_segment(&ident.name),
+            Uuid::new_v4()
+        ));
+        let text = dir.to_str().context("non-UTF8 table location")?;
+        duckdb_location(text)
+    }
+
+    /// Atomically create a namespace marker under `<warehouse>/_catalog/namespaces/`.
+    ///
+    /// For nested namespaces, the immediate parent namespace must already exist.
+    pub fn create_namespace(
+        &self,
+        namespace: &Namespace,
+        properties: BTreeMap<String, String>,
+    ) -> Result<LoadedNamespace> {
+        validate_namespace(namespace)?;
+        let _lock = self.lock_catalog()?;
+        if let Some(parent) = namespace.parent()
+            && !self.namespace_exists(&parent)?
+        {
+            return Err(S3CasError::NamespaceNotFound(parent).into());
+        }
+        self.ensure_catalog_meta()?;
+        let path = self.namespace_marker_path(namespace);
+        let parent_dir = path
+            .parent()
+            .context("missing namespace parent directory")?;
+        self.ensure_dir(parent_dir)?;
+        let record = NamespaceRecord {
+            format_version: NAMESPACE_FORMAT_VERSION,
+            namespace: namespace.levels().to_vec(),
+            properties: properties.clone(),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        match self.install(&path, &bytes, false) {
+            Ok(()) => {}
+            Err(err)
+                if err
+                    .downcast_ref::<tempfile::PersistError>()
+                    .is_some_and(|e| e.error.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                return Err(S3CasError::NamespaceAlreadyExists(namespace.clone()).into());
+            }
+            Err(err) => return Err(err),
+        }
+        self.sync_directory(&path).context(DurabilityUncertain)?;
+        Ok(LoadedNamespace {
+            namespace: namespace.clone(),
+            properties,
+            etag: local_pointer_etag(&bytes),
+        })
+    }
+
+    /// Return whether `namespace` has an explicit marker under `<warehouse>/_catalog/namespaces/`.
+    pub fn namespace_exists(&self, namespace: &Namespace) -> Result<bool> {
+        validate_namespace(namespace)?;
+        Ok(self.namespace_marker_path(namespace).try_exists()?)
+    }
+
+    /// Load namespace properties and current ETag from `<warehouse>/_catalog/namespaces/`.
+    pub fn load_namespace(&self, namespace: &Namespace) -> Result<LoadedNamespace> {
+        validate_namespace(namespace)?;
+        self.check_catalog_meta_if_present()?;
+        let path = self.namespace_marker_path(namespace);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(S3CasError::NamespaceNotFound(namespace.clone()).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let record = parse_namespace_record(&path.to_string_lossy(), namespace, &bytes)?;
+        Ok(LoadedNamespace {
+            namespace: namespace.clone(),
+            properties: record.properties,
+            etag: local_pointer_etag(&bytes),
+        })
+    }
+
+    /// Load namespace properties.
+    pub fn load_namespace_properties(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<BTreeMap<String, String>> {
+        Ok(self.load_namespace(namespace)?.properties)
+    }
+
+    /// Atomically update namespace properties under the catalog lock.
+    pub fn update_namespace_properties(
+        &self,
+        namespace: &Namespace,
+        updates: BTreeMap<String, String>,
+        removals: &[String],
+    ) -> Result<NamespacePropertiesUpdate> {
+        validate_namespace(namespace)?;
+        for key in removals {
+            ensure!(
+                !updates.contains_key(key),
+                "namespace property '{key}' cannot appear in both updates and removals"
+            );
+        }
+        let _lock = self.lock_catalog()?;
+        let loaded = self.load_namespace(namespace)?;
+        let mut next_props = loaded.properties;
+        let mut updated = Vec::new();
+        let mut removed = Vec::new();
+        let mut missing = Vec::new();
+
+        for key in removals {
+            if next_props.remove(key).is_some() {
+                removed.push(key.clone());
+            } else {
+                missing.push(key.clone());
+            }
+        }
+        for (key, value) in updates {
+            next_props.insert(key.clone(), value);
+            updated.push(key);
+        }
+
+        let path = self.namespace_marker_path(namespace);
+        let record = NamespaceRecord {
+            format_version: NAMESPACE_FORMAT_VERSION,
+            namespace: namespace.levels().to_vec(),
+            properties: next_props.clone(),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        self.install(&path, &bytes, true)?;
+        self.sync_directory(&path).context(DurabilityUncertain)?;
+        Ok(NamespacePropertiesUpdate {
+            etag: local_pointer_etag(&bytes),
+            updated,
+            removed,
+            missing,
+            properties: next_props,
+        })
+    }
+
+    /// List direct child namespaces under `parent`, or top-level namespaces when `parent` is
+    /// `None`.
+    pub fn list_namespaces(&self, parent: Option<&Namespace>) -> Result<Vec<Namespace>> {
+        self.check_catalog_meta_if_present()?;
+        let dir = if let Some(parent) = parent {
+            validate_namespace(parent)?;
+            if !self.namespace_exists(parent)? {
+                return Err(S3CasError::NamespaceNotFound(parent.clone()).into());
+            }
+            self.namespace_dir(parent)
+        } else {
+            self.namespaces_root()
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = BTreeSet::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            if !entry.path().join(NAMESPACE_MARKER).is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(encoded) = name.to_str() else {
+                continue;
+            };
+            let decoded = decode_segment(encoded, &entry.path().to_string_lossy())?;
+            let mut levels = parent.map_or_else(Vec::new, |p| p.levels().to_vec());
+            levels.push(decoded);
+            out.insert(Namespace::new(levels)?);
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Drop an empty namespace marker. Fails closed with [`S3CasError::NamespaceNotEmpty`] if
+    /// any table, view, or child namespace exists under it.
+    pub fn drop_namespace(&self, namespace: &Namespace) -> Result<()> {
+        validate_namespace(namespace)?;
+        let _cat_lock = self.lock_catalog()?;
+        let marker_path = self.namespace_marker_path(namespace);
+        if !marker_path.try_exists()? {
+            return Err(S3CasError::NamespaceNotFound(namespace.clone()).into());
+        }
+        if !self.list_tables(namespace)?.is_empty()
+            || !self.list_views(namespace)?.is_empty()
+            || self.has_directory_table_in_namespace(namespace)?
+        {
+            return Err(S3CasError::NamespaceNotEmpty(namespace.clone()).into());
+        }
+        if !self.list_namespaces(Some(namespace))?.is_empty() {
+            return Err(S3CasError::NamespaceNotEmpty(namespace.clone()).into());
+        }
+        match fs::remove_file(&marker_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(S3CasError::NamespaceNotFound(namespace.clone()).into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.sync_directory(&marker_path)
+            .context(DurabilityUncertain)?;
+        Ok(())
+    }
+
+    fn has_directory_table_in_namespace(&self, namespace: &Namespace) -> Result<bool> {
+        let mut encoded_ns_dir = self.root.clone();
+        for level in namespace.levels() {
+            encoded_ns_dir.push(encode_segment(level));
+        }
+        let entries = match fs::read_dir(&encoded_ns_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && Self::has_published_table_metadata(&entry.path().join("metadata"))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Return whether a table (pointer-backed or local directory-backed) exists at `ident`.
+    pub fn table_exists(&self, ident: &TableIdent) -> Result<bool> {
+        validate_ident(ident)?;
+        self.table_exists_for_ident(ident)
+    }
+
+    /// List all pointer-registered tables under `<warehouse>/_catalog/tables/<namespace>/`.
+    pub fn list_tables(&self, namespace: &Namespace) -> Result<Vec<TableIdent>> {
+        validate_namespace(namespace)?;
+        self.check_catalog_meta_if_present()?;
+        let pointer_dir = self.table_dir_for_namespace(namespace);
+        let entries = match fs::read_dir(&pointer_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut tables = BTreeSet::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(encoded_name) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+                continue;
+            };
+            let decoded = decode_segment(encoded_name, &entry.path().to_string_lossy())?;
+            tables.insert(TableIdent::new(namespace.clone(), decoded)?);
+        }
+        Ok(tables.into_iter().collect())
+    }
+
+    /// Load a parsed pointer from `<warehouse>/_catalog/tables/<ns>/<table>.json` together with
+    /// its current ETag.
+    pub fn load_table_pointer(&self, ident: &TableIdent) -> Result<(String, CatalogTablePointer)> {
+        validate_ident(ident)?;
+        self.check_catalog_meta_if_present()?;
+        let path = self.table_pointer_path(ident);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(S3CasError::TableNotFound(ident.clone()).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let pointer = parse_catalog_table_pointer(&path.to_string_lossy(), &bytes)?;
+        Ok((local_pointer_etag(&bytes), pointer))
+    }
+
+    /// Load a format-general catalog table entry (supporting `_catalog/tables/` Iceberg and
+    /// generic pointers as well as directory-backed local Iceberg tables).
+    pub fn load_table_entry(&self, ident: &TableIdent) -> Result<CatalogTableEntry> {
+        validate_ident(ident)?;
+        self.check_catalog_meta_if_present()?;
+        let pointer_path = self.table_pointer_path(ident);
+        match fs::read(&pointer_path) {
+            Ok(bytes) => {
+                let etag = local_pointer_etag(&bytes);
+                let path_str = pointer_path.to_string_lossy();
+                match parse_catalog_table_pointer(&path_str, &bytes)? {
+                    CatalogTablePointer::Iceberg(pointer) => {
+                        let raw_metadata = self.get(&pointer.metadata_location)?;
+                        let metadata = TableMetadata::parse(&raw_metadata)?;
+                        let metadata_uuid = extract_table_uuid(&metadata)?;
+                        if metadata_uuid != pointer.table_uuid {
+                            return Err(S3CasError::CorruptPointer {
+                                path: path_str.into_owned(),
+                                detail: format!(
+                                    "table-uuid mismatch: pointer has {}, metadata has {}",
+                                    pointer.table_uuid, metadata_uuid
+                                ),
+                            }
+                            .into());
+                        }
+                        Ok(CatalogTableEntry::Iceberg(LoadedTable {
+                            ident: ident.clone(),
+                            etag,
+                            pointer,
+                            metadata,
+                            raw_metadata,
+                        }))
+                    }
+                    CatalogTablePointer::Generic(pointer) => {
+                        Ok(CatalogTableEntry::Generic(LoadedGenericTable {
+                            ident: ident.clone(),
+                            etag,
+                            pointer,
+                        }))
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let tbl_cat = self.table_catalog(ident)?;
+                if let Some((ver_str, raw_metadata)) = tbl_cat.load()? {
+                    let metadata = TableMetadata::parse(&raw_metadata)?;
+                    let table_uuid = extract_table_uuid(&metadata)?;
+                    let metadata_version = ver_str.parse::<u64>()?;
+                    let metadata_location =
+                        format!("{}/metadata/v{ver_str}.metadata.json", tbl_cat.location());
+                    let pointer = TablePointer {
+                        format_version: POINTER_FORMAT_VERSION,
+                        format: default_iceberg_format(),
+                        table_uuid,
+                        metadata_version,
+                        metadata_location,
+                        previous_metadata_location: None,
+                    };
+                    Ok(CatalogTableEntry::Iceberg(LoadedTable {
+                        ident: ident.clone(),
+                        etag: ver_str,
+                        pointer,
+                        metadata,
+                        raw_metadata,
+                    }))
+                } else {
+                    Err(S3CasError::TableNotFound(ident.clone()).into())
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// List and load all table entries directly under `namespace`, sorted by [`TableIdent`].
+    pub fn list_table_entries(&self, namespace: &Namespace) -> Result<Vec<CatalogTableEntry>> {
+        self.check_catalog_meta_if_present()?;
+        let idents = self.list_tables(namespace)?;
+        let mut entries = Vec::with_capacity(idents.len());
+        for ident in idents {
+            match self.load_table_entry(&ident) {
+                Ok(entry) => entries.push(entry),
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<S3CasError>(),
+                        Some(S3CasError::TableNotFound(_))
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Atomically create a non-Iceberg generic table pointer under
+    /// `<warehouse>/_catalog/tables/<ns>/<table>.json`, enforcing `goose.managed_by` with
+    /// [`WriteOrigin::Adhoc`].
+    pub fn create_generic_table(
+        &self,
+        ident: &TableIdent,
+        pointer: &GenericTablePointer,
+    ) -> Result<LoadedGenericTable> {
+        self.create_generic_table_with_options(ident, pointer, &CommitOptions::default())
+    }
+
+    /// Atomically create a non-Iceberg generic table pointer with an explicit [`WriteOrigin`].
+    pub fn create_generic_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        pointer: &GenericTablePointer,
+        origin: &WriteOrigin,
+    ) -> Result<LoadedGenericTable> {
+        self.create_generic_table_with_options(
+            ident,
+            pointer,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Atomically create a non-Iceberg generic table pointer with explicit [`CommitOptions`].
+    pub fn create_generic_table_with_options(
+        &self,
+        ident: &TableIdent,
+        pointer: &GenericTablePointer,
+        options: &CommitOptions,
+    ) -> Result<LoadedGenericTable> {
+        validate_ident(ident)?;
+        let pointer = pointer.normalized()?;
+        check_managed_write(
+            &ident.to_string(),
+            &pointer.properties,
+            &options.write_origin,
+        )?;
+        let _view_lock = self.lock_views()?;
+        let _cat_lock = self.lock_catalog()?;
+        if self.view_exists(ident)? {
+            return Err(CatalogError::AlreadyExists(ident.to_string()).into());
+        }
+        if self.table_exists_for_ident(ident)? {
+            return Err(S3CasError::TableAlreadyExists(ident.clone()).into());
+        }
+        self.ensure_catalog_meta()?;
+
+        let path = self.table_pointer_path(ident);
+        let parent = path
+            .parent()
+            .context("missing table pointer parent directory")?;
+        self.ensure_dir(parent)?;
+        let bytes = serde_json::to_vec(&pointer)?;
+        match self.install(&path, &bytes, false) {
+            Ok(()) => {}
+            Err(err)
+                if err
+                    .downcast_ref::<tempfile::PersistError>()
+                    .is_some_and(|e| e.error.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                return Err(S3CasError::TableAlreadyExists(ident.clone()).into());
+            }
+            Err(err) => return Err(err),
+        }
+        self.sync_directory(&path).context(DurabilityUncertain)?;
+        Ok(LoadedGenericTable {
+            ident: ident.clone(),
+            etag: local_pointer_etag(&bytes),
+            pointer,
+        })
+    }
+
+    /// Load a non-Iceberg generic table pointer from
+    /// `<warehouse>/_catalog/tables/<ns>/<table>.json`.
+    pub fn load_generic_table(&self, ident: &TableIdent) -> Result<LoadedGenericTable> {
+        validate_ident(ident)?;
+        self.check_catalog_meta_if_present()?;
+        let path = self.table_pointer_path(ident);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(S3CasError::TableNotFound(ident.clone()).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let pointer = parse_generic_table_pointer(&path.to_string_lossy(), &bytes)?;
+        Ok(LoadedGenericTable {
+            ident: ident.clone(),
+            etag: local_pointer_etag(&bytes),
+            pointer,
+        })
+    }
+
+    /// Atomically replace an existing local generic table pointer, verifying `expected_etag`
+    /// and enforcing `goose.managed_by` with [`WriteOrigin::Adhoc`].
+    pub fn replace_generic_table(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        next: &GenericTablePointer,
+    ) -> Result<LoadedGenericTable> {
+        self.replace_generic_table_with_options(
+            ident,
+            expected_etag,
+            next,
+            &CommitOptions::default(),
+        )
+    }
+
+    /// Atomically replace an existing local generic table pointer with an explicit [`WriteOrigin`].
+    pub fn replace_generic_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        next: &GenericTablePointer,
+        origin: &WriteOrigin,
+    ) -> Result<LoadedGenericTable> {
+        self.replace_generic_table_with_options(
+            ident,
+            expected_etag,
+            next,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Atomically replace an existing local generic table pointer with explicit [`CommitOptions`].
+    pub fn replace_generic_table_with_options(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        next: &GenericTablePointer,
+        options: &CommitOptions,
+    ) -> Result<LoadedGenericTable> {
+        validate_ident(ident)?;
+        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+        let next = next.normalized()?;
+        let _cat_lock = self.lock_catalog()?;
+        let loaded = self.load_generic_table(ident)?;
+        check_managed_write(
+            &ident.to_string(),
+            &loaded.pointer.properties,
+            &options.write_origin,
+        )?;
+        check_managed_write(&ident.to_string(), &next.properties, &options.write_origin)?;
+        if loaded.etag != expected_etag {
+            return Err(S3CasError::CommitConflict {
+                table: ident.clone(),
+                expected_etag: Some(expected_etag.to_owned()),
+            }
+            .into());
+        }
+
+        let path = self.table_pointer_path(ident);
+        let bytes = serde_json::to_vec(&next)?;
+        self.install(&path, &bytes, true)?;
+        self.sync_directory(&path).context(DurabilityUncertain)?;
+        Ok(LoadedGenericTable {
+            ident: ident.clone(),
+            etag: local_pointer_etag(&bytes),
+            pointer: next,
+        })
+    }
+
+    /// Atomically update properties on a local generic table pointer, enforcing
+    /// `goose.managed_by` with [`WriteOrigin::Adhoc`].
+    pub fn update_generic_table_properties(
+        &self,
+        ident: &TableIdent,
+        expected_etag: Option<&str>,
+        updates: BTreeMap<String, String>,
+        removals: &[String],
+    ) -> Result<GenericTablePropertiesUpdate> {
+        self.update_generic_table_properties_with_options(
+            ident,
+            expected_etag,
+            updates,
+            removals,
+            &CommitOptions::default(),
+        )
+    }
+
+    /// Atomically update properties on a local generic table pointer with an explicit
+    /// [`WriteOrigin`].
+    pub fn update_generic_table_properties_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: Option<&str>,
+        updates: BTreeMap<String, String>,
+        removals: &[String],
+        origin: &WriteOrigin,
+    ) -> Result<GenericTablePropertiesUpdate> {
+        self.update_generic_table_properties_with_options(
+            ident,
+            expected_etag,
+            updates,
+            removals,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Atomically update properties on a local generic table pointer with explicit
+    /// [`CommitOptions`].
+    pub fn update_generic_table_properties_with_options(
+        &self,
+        ident: &TableIdent,
+        expected_etag: Option<&str>,
+        updates: BTreeMap<String, String>,
+        removals: &[String],
+        options: &CommitOptions,
+    ) -> Result<GenericTablePropertiesUpdate> {
+        validate_ident(ident)?;
+        if let Some(tag) = expected_etag {
+            ensure!(!tag.is_empty(), "expected ETag cannot be empty");
+        }
+        for key in removals {
+            ensure!(
+                !updates.contains_key(key),
+                "table property '{key}' cannot appear in both updates and removals"
+            );
+        }
+        let _cat_lock = self.lock_catalog()?;
+        let loaded = self.load_generic_table(ident)?;
+        check_managed_write(
+            &ident.to_string(),
+            &loaded.pointer.properties,
+            &options.write_origin,
+        )?;
+
+        let mut next_props = loaded.pointer.properties.clone();
+        let mut updated = Vec::new();
+        let mut removed = Vec::new();
+        let mut missing = Vec::new();
+        for key in removals {
+            if next_props.remove(key).is_some() {
+                removed.push(key.clone());
+            } else {
+                missing.push(key.clone());
+            }
+        }
+        for (key, value) in updates {
+            next_props.insert(key.clone(), value);
+            updated.push(key);
+        }
+        check_managed_write(&ident.to_string(), &next_props, &options.write_origin)?;
+
+        if let Some(expected) = expected_etag
+            && loaded.etag != expected
+        {
+            return Err(S3CasError::CommitConflict {
+                table: ident.clone(),
+                expected_etag: Some(expected.to_owned()),
+            }
+            .into());
+        }
+
+        let mut next_pointer = loaded.pointer;
+        next_pointer.properties = next_props.clone();
+        let path = self.table_pointer_path(ident);
+        let bytes = serde_json::to_vec(&next_pointer)?;
+        self.install(&path, &bytes, true)?;
+        self.sync_directory(&path).context(DurabilityUncertain)?;
+        let etag = local_pointer_etag(&bytes);
+        let table = LoadedGenericTable {
+            ident: ident.clone(),
+            etag: etag.clone(),
+            pointer: next_pointer,
+        };
+        Ok(GenericTablePropertiesUpdate {
+            table,
+            etag,
+            updated,
+            removed,
+            missing,
+            properties: next_props,
+        })
+    }
+
+    /// Rename a local generic table pointer from `from` to `to`, enforcing `goose.managed_by`
+    /// with [`WriteOrigin::Adhoc`].
+    pub fn rename_generic_table(
+        &self,
+        from: &TableIdent,
+        to: &TableIdent,
+    ) -> Result<LoadedGenericTable> {
+        self.rename_generic_table_with_options(from, to, &CommitOptions::default())
+    }
+
+    /// Rename a local generic table pointer from `from` to `to` with an explicit [`WriteOrigin`].
+    pub fn rename_generic_table_with_origin(
+        &self,
+        from: &TableIdent,
+        to: &TableIdent,
+        origin: &WriteOrigin,
+    ) -> Result<LoadedGenericTable> {
+        self.rename_generic_table_with_options(
+            from,
+            to,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Rename a local generic table pointer from `from` to `to` with explicit [`CommitOptions`].
+    pub fn rename_generic_table_with_options(
+        &self,
+        from: &TableIdent,
+        to: &TableIdent,
+        options: &CommitOptions,
+    ) -> Result<LoadedGenericTable> {
+        validate_ident(from)?;
+        validate_ident(to)?;
+        let _view_lock = self.lock_views()?;
+        let _cat_lock = self.lock_catalog()?;
+        if from == to {
+            let src = self.load_generic_table(from)?;
+            check_managed_write(
+                &from.to_string(),
+                &src.pointer.properties,
+                &options.write_origin,
+            )?;
+            return Ok(src);
+        }
+        if self.view_exists(to)? {
+            return Err(CatalogError::AlreadyExists(to.to_string()).into());
+        }
+        if self.table_exists_for_ident(to)? {
+            return Err(S3CasError::TableAlreadyExists(to.clone()).into());
+        }
+
+        let src = self.load_generic_table(from)?;
+        check_managed_write(
+            &from.to_string(),
+            &src.pointer.properties,
+            &options.write_origin,
+        )?;
+        let from_path = self.table_pointer_path(from);
+        let to_path = self.table_pointer_path(to);
+        let to_parent = to_path
+            .parent()
+            .context("missing destination table pointer parent directory")?;
+        self.ensure_dir(to_parent)?;
+        let bytes = serde_json::to_vec(&src.pointer)?;
+        match self.install(&to_path, &bytes, false) {
+            Ok(()) => {}
+            Err(err)
+                if err
+                    .downcast_ref::<tempfile::PersistError>()
+                    .is_some_and(|e| e.error.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                return Err(S3CasError::TableAlreadyExists(to.clone()).into());
+            }
+            Err(err) => return Err(err),
+        }
+        self.sync_directory(&to_path).context(DurabilityUncertain)?;
+        fs::remove_file(&from_path)?;
+        self.sync_directory(&from_path)
+            .context(DurabilityUncertain)?;
+        Ok(LoadedGenericTable {
+            ident: to.clone(),
+            etag: local_pointer_etag(&bytes),
+            pointer: src.pointer,
+        })
+    }
+
+    /// Drop a local generic table pointer and optionally purge its target file/directory inside
+    /// the warehouse, enforcing `goose.managed_by` with [`WriteOrigin::Adhoc`].
+    pub fn drop_generic_table(&self, ident: &TableIdent, purge: bool) -> Result<()> {
+        self.drop_generic_table_with_options(ident, None, purge, &CommitOptions::default())
+    }
+
+    /// Drop a local generic table pointer with an explicit [`WriteOrigin`].
+    pub fn drop_generic_table_with_origin(
+        &self,
+        ident: &TableIdent,
+        purge: bool,
+        origin: &WriteOrigin,
+    ) -> Result<()> {
+        self.drop_generic_table_with_options(
+            ident,
+            None,
+            purge,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Drop a local generic table pointer only if its ETag matches `expected_etag`.
+    pub fn drop_generic_table_if_match(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        purge: bool,
+    ) -> Result<()> {
+        self.drop_generic_table_with_options(
+            ident,
+            Some(expected_etag),
+            purge,
+            &CommitOptions::default(),
+        )
+    }
+
+    /// Drop a local generic table pointer only if its ETag matches `expected_etag`, enforcing
+    /// `goose.managed_by` with an explicit [`WriteOrigin`].
+    pub fn drop_generic_table_if_match_with_origin(
+        &self,
+        ident: &TableIdent,
+        expected_etag: &str,
+        purge: bool,
+        origin: &WriteOrigin,
+    ) -> Result<()> {
+        self.drop_generic_table_with_options(
+            ident,
+            Some(expected_etag),
+            purge,
+            &CommitOptions::new().with_write_origin(origin.clone()),
+        )
+    }
+
+    /// Drop a local generic table pointer with optional `expected_etag` CAS and explicit
+    /// [`CommitOptions`].
+    pub fn drop_generic_table_with_options(
+        &self,
+        ident: &TableIdent,
+        expected_etag: Option<&str>,
+        purge: bool,
+        options: &CommitOptions,
+    ) -> Result<()> {
+        validate_ident(ident)?;
+        if let Some(tag) = expected_etag {
+            ensure!(!tag.is_empty(), "expected ETag cannot be empty");
+        }
+        let _cat_lock = self.lock_catalog()?;
+        let loaded = self.load_generic_table(ident)?;
+        check_managed_write(
+            &ident.to_string(),
+            &loaded.pointer.properties,
+            &options.write_origin,
+        )?;
+        if let Some(expected) = expected_etag
+            && loaded.etag != expected
+        {
+            return Err(S3CasError::CommitConflict {
+                table: ident.clone(),
+                expected_etag: Some(expected.to_owned()),
+            }
+            .into());
+        }
+
+        let purge_path = if purge {
+            let normalized = normalize_table_location(&loaded.pointer.location)?;
+            let target = Self::object_path(&normalized)?;
+            let catalog_dir = self.catalog_root();
+            ensure!(
+                target.starts_with(&self.root)
+                    && target != self.root
+                    && !target.starts_with(&catalog_dir)
+                    && !catalog_dir.starts_with(&target),
+                "refusing to purge table location outside warehouse or overlapping catalog metadata"
+            );
+            Some(target)
+        } else {
+            None
+        };
+
+        let path = self.table_pointer_path(ident);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(S3CasError::TableNotFound(ident.clone()).into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.sync_directory(&path).context(DurabilityUncertain)?;
+
+        if let Some(target) = purge_path {
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target)?,
+                Ok(_) => fs::remove_file(&target)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Compute the default local `file:///` location for a view under this warehouse root.
     pub fn default_view_location(&self, ident: &TableIdent) -> Result<String> {
         validate_ident(ident)?;
@@ -392,6 +1384,7 @@ impl LocalCatalog {
         if path.try_exists()? {
             return Err(CatalogError::AlreadyExists(ident.to_string()).into());
         }
+        self.ensure_catalog_meta()?;
         let location = match request.location {
             Some(loc) => loc,
             None => self.default_view_location(ident)?,
@@ -607,6 +1600,18 @@ fn local_view_etag(version_id: i64, bytes: &[u8]) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("\"local-v{version_id}-{hash:016x}\"")
+}
+
+fn local_pointer_etag(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        h1 ^= u64::from(byte);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(byte).wrapping_add(idx as u64);
+        h2 = h2.rotate_left(5).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    format!("\"local-p{:x}-{h1:016x}{h2:016x}\"", bytes.len())
 }
 
 impl ViewCatalog for LocalCatalog {

@@ -125,6 +125,13 @@ uri = "s3://warehouse/curated"
 auth = "store"
 read_only = false
 
+[catalogs.general]
+type = "cas"
+uri = "s3://warehouse/general"
+auth = "store"
+read_only = false
+limits = { max_scan = "1 GiB", timeout = "15s" }
+
 [catalogs.local]
 type = "directory"
 uri = "data"
@@ -224,6 +231,13 @@ fn full_schema_round_trips_toml_and_json() {
     ));
     assert!(matches!(
         spec.catalogs["curated"],
+        CatalogSpec::Iceberg {
+            read_only: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        spec.catalogs["general"],
         CatalogSpec::Iceberg {
             read_only: false,
             ..
@@ -1158,5 +1172,105 @@ fn deterministic_property_roundtrip_sql_sizes_and_secret_redaction() {
             !format!("{spec:?}").contains(&secret),
             "case {case} Debug leaked secret"
         );
+    }
+}
+
+#[test]
+fn cas_catalog_type_alias_profiles_and_negative_validation() {
+    let doc = r#"version = 1
+
+[defaults]
+catalog = "lake"
+
+[auth.s3_creds]
+type = "aws_chain"
+region = "us-east-1"
+
+[catalogs.lake]
+type = "cas"
+description = "Format-general CAS catalog"
+uri = "s3://warehouse/lake"
+auth = "s3_creds"
+read_only = true
+limits = { timeout = "20s", max_scan = "4 GiB" }
+
+[catalogs.ice]
+type = "iceberg"
+uri = "s3://warehouse/ice"
+auth = "s3_creds"
+read_only = true
+
+[profiles.write.catalogs.lake]
+type = "cas"
+read_only = false
+auth = "none"
+
+[profiles.write.catalogs.ice]
+type = "cas"
+read_only = false
+"#;
+
+    let parsed = parse_str(doc, WorkspaceFormat::Toml).unwrap();
+    assert!(matches!(
+        &parsed.catalogs["lake"],
+        CatalogSpec::Iceberg {
+            description: Some(desc),
+            uri,
+            auth: Some(auth),
+            read_only: true,
+            ..
+        } if desc == "Format-general CAS catalog" && uri == "s3://warehouse/lake" && auth == "s3_creds"
+    ));
+
+    // JSON wire payload with `"type": "cas"` also decodes cleanly.
+    let json_doc =
+        r#"{"version":1,"catalogs":{"c":{"type":"cas","uri":"s3://wh/c","read_only":false}}}"#;
+    let from_json = parse_embedded_or_wire(json_doc).unwrap();
+    from_json.validate_structure().unwrap();
+    assert!(matches!(
+        from_json.catalogs["c"],
+        CatalogSpec::Iceberg {
+            read_only: false,
+            ..
+        }
+    ));
+
+    // Profile resolution preserves inherited `uri` when patching `type = "cas"` across both `cas`
+    // and `iceberg` base catalogs, and clears `auth = "none"`.
+    let mut resolved = parsed.resolve_profile(Some("write")).unwrap();
+    resolved.validate_structure().unwrap();
+    assert_eq!(resolved.catalogs["lake"].uri(), Some("s3://warehouse/lake"));
+    assert_eq!(resolved.catalogs["lake"].auth(), None);
+    assert!(!resolved.catalogs["lake"].is_read_only());
+    assert_eq!(resolved.catalogs["ice"].uri(), Some("s3://warehouse/ice"));
+    assert!(!resolved.catalogs["ice"].is_read_only());
+
+    // Untrusted workspace downgrade forces read_only = true.
+    resolved.downgrade_untrusted_writes();
+    assert!(resolved.catalogs["lake"].is_read_only());
+    assert!(resolved.catalogs["ice"].is_read_only());
+
+    // Negative structural checks on `type = "cas"` catalogs and profile patches.
+    assert!(
+        parse_str(
+            "version = 1\n[catalogs.c]\ntype = \"cas\"\nuri = \"s3://b/p\"\nunknown_field = true\n",
+            WorkspaceFormat::Toml,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_str(
+            "version = 1\n[profiles.dev.catalogs.c]\ntype = \"cas\"\nsigv4_region = \"us-east-1\"\n",
+            WorkspaceFormat::Toml,
+        )
+        .is_err()
+    );
+    for bad_struct in [
+        "version = 1\n[catalogs.c]\ntype = \"cas\"\nuri = \"   \"\n",
+        "version = 1\n[catalogs.c]\ntype = \"cas\"\nuri = \"s3://b/p\"\nauth = \"missing\"\n",
+        "version = 1\n[catalogs.c]\ntype = \"cas\"\nuri = \"s3://b/p\"\nlimits = { timeout = \"0s\" }\n",
+    ] {
+        let s = parse_str(bad_struct, WorkspaceFormat::Toml).unwrap();
+        assert!(s.validate_structure().is_err(), "{bad_struct}");
     }
 }
