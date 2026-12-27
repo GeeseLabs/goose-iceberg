@@ -32,9 +32,10 @@ pub fn equality_fields(table: &TableMetadata, ids: &[i32]) -> Result<Vec<Field>>
             let f = table.historical_field(*id)?;
             ensure!(
                 seen.insert(id)
-                    && f.ty
-                        .as_primitive()
-                        .is_some_and(|ty| !matches!(ty, "double" | "float" | "unknown")),
+                    && f.ty.as_primitive().is_some_and(|ty| !matches!(
+                        ty,
+                        "double" | "float" | "unknown" | "variant"
+                    )),
                 "invalid equality ID"
             );
             Ok(f.clone())

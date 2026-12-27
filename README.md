@@ -4,7 +4,7 @@ Shared Apache Iceberg v2/v3 Rust crates for GeeseLabs projects ([GooseDB by Gees
 
 ## Architecture
 
-`goose-iceberg` is structured into four crates across three layers so analytical engines, CDC pipelines, and incremental refresh runtimes share one spec-hardened Iceberg core without pulling in each other's runtimes:
+`goose-iceberg` is structured into five crates so analytical engines, CDC pipelines, and incremental refresh runtimes share one spec-hardened Iceberg core and one `Goosefile.toml` / `goose.toml` contract without pulling in each other's runtimes:
 
 1. **`goose-iceberg-spec`** *(sans-IO)*:
    - Iceberg v2 & v3 table metadata JSON parsing, validation (`current-snapshot-id` ↔ `refs.main` consistency, schema/partition-spec invariants), and serialization.
@@ -20,6 +20,8 @@ Shared Apache Iceberg v2/v3 Rust crates for GeeseLabs projects ([GooseDB by Gees
 4. **`goose-iceberg-arrow`**:
    - Arrow/Parquet `field_id`-based projection, typed `initial-default` synthesis, and v2 Position Delete + v3 Puffin DV visibility filtering.
    - Data and equality-delete Parquet writers return exact byte and row counts, null counts and Iceberg binary bounds. The Puffin writer returns a v3 delete entry.
+5. **`goose-iceberg-workspace`** *(lightweight SSOT: `serde`, `serde_json`, `toml` only)*:
+   - Authoritative `Goosefile.toml` schema, strict TOML disk codec (plus `parse_embedded_or_wire` for in-memory TOML/JSON), recursive `include` composition with cycle detection and pluggable file reader, profile overlays (`remove = true`, `auth = "none"`, `dormant_auth`), and shared `~/.config/goose/goose.toml` (with `config.toml` fallback) client connection and env helpers.
 
 ## Usage
 

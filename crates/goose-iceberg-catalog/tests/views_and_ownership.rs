@@ -604,3 +604,28 @@ mod local_tests {
         Ok(())
     }
 }
+
+#[test]
+fn catalog_reexports_canonical_snapshot_summary_keys() {
+    assert_eq!(
+        goose_iceberg_catalog::SUMMARY_SMALL_DATA_FILES,
+        "goose.small_data_files"
+    );
+    assert_eq!(
+        goose_iceberg_catalog::SUMMARY_PUFFIN_DV_FILES,
+        "goose.puffin_dv_files"
+    );
+    assert_eq!(
+        goose_iceberg_catalog::SUMMARY_DELETE_ROW_RATIO,
+        "goose.delete_row_ratio"
+    );
+    assert_eq!(
+        goose_iceberg_catalog::SUMMARY_UNCLUSTERED_BYTES,
+        "goose.unclustered_bytes"
+    );
+    assert_eq!(
+        goose_iceberg_catalog::SUMMARY_IDEMPOTENCY_KEY,
+        "goose.idempotency_key"
+    );
+    assert_eq!(goose_iceberg_catalog::HEALTH_SUMMARY_KEYS.len(), 4);
+}

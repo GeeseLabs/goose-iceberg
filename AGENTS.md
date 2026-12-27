@@ -8,6 +8,7 @@ Engineering rules for `GeeseLabs/goose-iceberg`:
    - `goose-iceberg-storage`: minimal OpenDAL-backed object I/O adapters.
    - `goose-iceberg-catalog`: minimal storage/catalog trait abstractions + atomic CAS commit helpers + Local, REST, and S3 Tables adapters. Must remain decoupled from engine-specific schedulers or SQL dialects.
    - `goose-iceberg-arrow`: Arrow/Parquet field-ID projection, schema-aware default filling, and v2 Position Delete + v3 Puffin DV visibility filtering.
+   - `goose-iceberg-workspace`: zero-heavy-dependency (`serde`, `serde_json`, `toml` only) single-source-of-truth `Goosefile.toml` workspace specification (with recursive `include`, profile overlays, and client `goose.toml` connection helpers). ZERO `opendal`, `tokio`, `schemars`, `serde-saphyr`, or engine runtime dependencies.
 3. **Toolchain & Crate Conventions**:
    - Edition `2024`, MSRV `1.98` (`resolver = "3"`), workspace lints enforced (`unsafe_op_in_unsafe_fn = "deny"`, `allow_attributes = "deny"`, `allow_attributes_without_reason = "deny"`, `dbg_macro = "deny"`, `disallowed_methods/types = "deny"`).
    - Never introduce `chrono`, `std::time::Instant`, or `tokio::sync::*` (enforced by `clippy.toml`); prefer `jiff` for calendar/timestamp logic and `fastant::Instant` if monotonic timing is ever needed.

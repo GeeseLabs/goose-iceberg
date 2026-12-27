@@ -97,6 +97,13 @@ pub mod ownership {
         }
     }
 }
+pub use goose_iceberg_spec::HEALTH_SUMMARY_KEYS;
+pub use goose_iceberg_spec::SUMMARY_DELETE_ROW_RATIO;
+pub use goose_iceberg_spec::SUMMARY_IDEMPOTENCY_KEY;
+pub use goose_iceberg_spec::SUMMARY_PUFFIN_DV_FILES;
+pub use goose_iceberg_spec::SUMMARY_SMALL_DATA_FILES;
+pub use goose_iceberg_spec::SUMMARY_UNCLUSTERED_BYTES;
+pub use goose_iceberg_spec::summary;
 pub use ownership::CatalogError;
 pub use ownership::CommitOptions;
 pub use ownership::MANAGED_BY_GOOSEFLOW;
