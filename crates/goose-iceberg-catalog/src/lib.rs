@@ -128,6 +128,7 @@ pub use s3_cas::CatalogTableEntry;
 pub use s3_cas::CatalogTablePointer;
 pub use s3_cas::CommittedTable;
 pub use s3_cas::ConditionalWrite;
+pub use s3_cas::GenericColumnSpec;
 pub use s3_cas::GenericTablePointer;
 pub use s3_cas::GenericTablePropertiesUpdate;
 pub use s3_cas::ICEBERG_TABLE_FORMAT;

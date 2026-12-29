@@ -1274,3 +1274,64 @@ read_only = false
         assert!(s.validate_structure().is_err(), "{bad_struct}");
     }
 }
+
+#[test]
+fn auth_and_catalog_type_errors_pinpoint_entry_and_field_without_leaking_secrets() {
+    let secret = "TOP_SECRET_MUST_NEVER_APPEAR_IN_DIAGNOSTIC";
+    for (toml_doc, expected_path) in [
+        (
+            "version = 1\n[auth.s3_creds]\ntype = \"aws_chain\"\nscope = [\"s3://bucket\"]\n"
+                .to_owned(),
+            "at auth.s3_creds.scope:",
+        ),
+        (
+            format!(
+                "version = 1\n[auth.prod_s3]\ntype = \"s3\"\naccess_key_id = {{ literal = \"{secret}\" }}\nsecret_access_key = \"{secret}\"\n"
+            ),
+            "at auth.prod_s3.secret_access_key:",
+        ),
+        (
+            "version = 1\n[auth.bad_kind]\ntype = \"kerberos\"\n".to_owned(),
+            "at auth.bad_kind.type:",
+        ),
+        (
+            "version = 1\n[auth.missing_key]\ntype = \"s3\"\naccess_key_id = { env = \"K\" }\n"
+                .to_owned(),
+            "at auth.missing_key.secret_access_key:",
+        ),
+        (
+            "version = 1\n[catalogs.ext]\ntype = \"unknown\"\nuri = \"s3://b/p\"\n".to_owned(),
+            "at catalogs.ext.type:",
+        ),
+        (
+            "version = 1\n[catalogs.lake]\ntype = \"cas\"\nuri = [\"s3://b/p\"]\n".to_owned(),
+            "at catalogs.lake.uri:",
+        ),
+    ] {
+        let err = parse_str(&toml_doc, WorkspaceFormat::Toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected_path),
+            "expected '{expected_path}' in '{msg}'"
+        );
+        assert!(!msg.contains(secret), "diagnostic leaked secret: {msg}");
+    }
+
+    // Profile overlay merge also reports `profiles.<profile>.auth.<name>.<field>`.
+    let profile_doc = r#"version = 1
+[auth.s3_creds]
+type = "aws_chain"
+
+[profiles.prod.auth.s3_creds]
+scope = ["s3://prod-bucket"]
+"#;
+    let err = parse_str(profile_doc, WorkspaceFormat::Toml)
+        .unwrap()
+        .resolve_profile(Some("prod"))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("at profiles.prod.auth.s3_creds.scope:"),
+        "unexpected profile error: {err}"
+    );
+}

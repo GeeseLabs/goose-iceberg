@@ -325,15 +325,49 @@ pub(crate) fn infer_catalogs(value: &mut Value) {
 // keys whose values failed, never input scalars or decoder snippets.
 struct TracedValue<'a> {
     value: &'a Value,
-    key: &'a str,
     path: &'a RefCell<Vec<&'a str>>,
 }
 
-impl<'de> de::IntoDeserializer<'de, serde_json::Error> for TracedValue<'de> {
-    type Deserializer = Self;
+struct TracedMapAccess<'a> {
+    iter: serde_json::map::Iter<'a>,
+    pending: Option<(&'a str, &'a Value)>,
+    path: &'a RefCell<Vec<&'a str>>,
+}
 
-    fn into_deserializer(self) -> Self {
-        self
+impl<'de> de::MapAccess<'de> for TracedMapAccess<'de> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> std::result::Result<Option<K::Value>, Self::Error> {
+        let Some((key, value)) = self.iter.next() else {
+            return Ok(None);
+        };
+        let key_str = key.as_str();
+        self.pending = Some((key_str, value));
+        seed.deserialize(de::IntoDeserializer::<serde_json::Error>::into_deserializer(key_str))
+            .map(Some)
+            .inspect_err(|_| {
+                self.path.borrow_mut().push(key_str);
+            })
+    }
+
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let (key, value) = self
+            .pending
+            .take()
+            .expect("next_value_seed called after next_key_seed");
+        seed.deserialize(TracedValue {
+            value,
+            path: self.path,
+        })
+        .inspect_err(|_| {
+            self.path.borrow_mut().push(key);
+        })
     }
 }
 
@@ -344,27 +378,14 @@ impl<'de> Deserializer<'de> for TracedValue<'de> {
         self,
         visitor: V,
     ) -> std::result::Result<V::Value, Self::Error> {
-        let result = match self.value {
-            Value::Object(map) => {
-                let entries = map.iter().map(|(key, value)| {
-                    (
-                        key.as_str(),
-                        TracedValue {
-                            value,
-                            key,
-                            path: self.path,
-                        },
-                    )
-                });
-                de::value::MapDeserializer::new(entries).deserialize_any(visitor)
-            }
+        match self.value {
+            Value::Object(map) => visitor.visit_map(TracedMapAccess {
+                iter: map.iter(),
+                pending: None,
+                path: self.path,
+            }),
             other => other.deserialize_any(visitor),
-        };
-        result.inspect_err(|_| {
-            if !self.key.is_empty() {
-                self.path.borrow_mut().push(self.key);
-            }
-        })
+        }
     }
 
     fn deserialize_option<V: de::Visitor<'de>>(
@@ -384,19 +405,52 @@ impl<'de> Deserializer<'de> for TracedValue<'de> {
         variants: &'static [&'static str],
         visitor: V,
     ) -> std::result::Result<V::Value, Self::Error> {
-        self.value
-            .deserialize_enum(name, variants, visitor)
-            .inspect_err(|_| {
-                if !self.key.is_empty() {
-                    self.path.borrow_mut().push(self.key);
-                }
-            })
+        self.value.deserialize_enum(name, variants, visitor)
     }
 
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
         bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map
         struct identifier ignored_any
+    }
+}
+
+fn value_at_path<'a>(mut current: &'a Value, segments: &[&str]) -> Option<&'a Value> {
+    for &seg in segments {
+        current = current.get(seg)?;
+    }
+    Some(current)
+}
+
+fn refine_tagged_field<'a, U: serde::de::DeserializeOwned>(
+    obj: &'a Map<String, Value>,
+    path: &mut Vec<&'a str>,
+) {
+    let Some((type_key, type_val)) = obj.get_key_value("type") else {
+        return;
+    };
+    let mut tag_only = Map::with_capacity(1);
+    tag_only.insert("type".to_owned(), type_val.clone());
+    if let Err(err) = U::deserialize(Value::Object(tag_only))
+        && !err.to_string().starts_with("missing field ")
+    {
+        path.push(type_key.as_str());
+        return;
+    }
+    for (key, val) in obj {
+        if key == "type" {
+            continue;
+        }
+        let mut probe = Map::with_capacity(2);
+        probe.insert("type".to_owned(), type_val.clone());
+        probe.insert(key.clone(), val.clone());
+        if let Err(err) = U::deserialize(Value::Object(probe)) {
+            let msg = err.to_string();
+            if !msg.starts_with("missing field ") && !msg.starts_with("unknown field ") {
+                path.push(key.as_str());
+                return;
+            }
+        }
     }
 }
 
@@ -412,12 +466,27 @@ pub(crate) fn decode_at<T: serde::de::DeserializeOwned>(
         let path = RefCell::new(Vec::new());
         let _ = T::deserialize(TracedValue {
             value: &value,
-            key: "",
             path: &path,
         });
         let mut path = path.take();
         path.extend(prefix.iter().rev().copied());
         path.reverse();
+        if let Some(Value::Object(obj)) =
+            path.get(prefix.len()..).and_then(|rel| value_at_path(&value, rel))
+        {
+            match path.as_slice() {
+                ["auth", _] | ["profiles", _, "auth", _] => {
+                    refine_tagged_field::<crate::AuthSpec>(obj, &mut path);
+                }
+                ["catalogs", _] | ["profiles", _, "catalogs", _] => {
+                    refine_tagged_field::<crate::CatalogSpec>(obj, &mut path);
+                }
+                ["tables", _, "format"] | ["profiles", _, "tables", _, "format"] => {
+                    refine_tagged_field::<crate::TableFormatSpec>(obj, &mut path);
+                }
+                _ => {}
+            }
+        }
         let message = error.to_string();
         let reason = if message.starts_with("unknown field")
             || message.starts_with("missing field")
