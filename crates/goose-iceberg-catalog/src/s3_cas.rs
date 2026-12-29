@@ -384,6 +384,31 @@ pub struct TablePointer {
     pub previous_metadata_location: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Declared column specification persisted inside [`GenericTablePointer::schema`] for
+/// non-self-describing table formats (such as `"jsonl"`, `"csv"`, and `"tsv"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenericColumnSpec {
+    pub name: String,
+    pub data_type: String,
+    #[serde(default = "default_true")]
+    pub nullable: bool,
+}
+
+impl GenericColumnSpec {
+    /// Construct a declared column specification.
+    pub fn new(name: impl Into<String>, data_type: impl Into<String>, nullable: bool) -> Self {
+        Self {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable,
+        }
+    }
+}
+
 /// On-store JSON pointer for a non-Iceberg table stored in `<warehouse>/_catalog/tables/`
 /// (for example `"parquet"`, `"goose"`, `"csv"`, `"jsonl"`, `"tsv"`, `"avro"`, or custom plugins).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +419,8 @@ pub struct GenericTablePointer {
     pub location: String,
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Vec<GenericColumnSpec>>,
 }
 
 impl GenericTablePointer {
@@ -411,6 +438,7 @@ impl GenericTablePointer {
             table_uuid: table_uuid.into(),
             location,
             properties,
+            schema: None,
         };
         pointer.validate()?;
         Ok(pointer)
@@ -424,6 +452,17 @@ impl GenericTablePointer {
         properties: BTreeMap<String, String>,
     ) -> Result<Self> {
         Self::new(format, Uuid::new_v4().to_string(), location, properties)
+    }
+
+    /// Attach or clear an optional persisted column schema.
+    pub fn with_schema(mut self, schema: impl Into<Option<Vec<GenericColumnSpec>>>) -> Self {
+        self.schema = schema.into();
+        self
+    }
+
+    /// Borrow the optional persisted column schema, if present.
+    pub fn schema(&self) -> Option<&[GenericColumnSpec]> {
+        self.schema.as_deref()
     }
 
     /// Validate structural invariants of a generic table pointer.
@@ -456,6 +495,28 @@ impl GenericTablePointer {
                 "table_uuid cannot be empty or contain NUL".into(),
             )
             .into());
+        }
+        if let Some(cols) = &self.schema {
+            if cols.is_empty() {
+                return Err(S3CasError::InvalidIdentifier(
+                    "generic table schema cannot be empty".into(),
+                )
+                .into());
+            }
+            for col in cols {
+                if col.name.is_empty() || col.name.contains('\0') {
+                    return Err(S3CasError::InvalidIdentifier(
+                        "generic table column name cannot be empty or contain NUL".into(),
+                    )
+                    .into());
+                }
+                if col.data_type.trim().is_empty() || col.data_type.contains('\0') {
+                    return Err(S3CasError::InvalidIdentifier(
+                        "generic table column data_type cannot be empty or contain NUL".into(),
+                    )
+                    .into());
+                }
+            }
         }
         let _ = normalize_table_location(&self.location)?;
         Ok(())
@@ -2788,6 +2849,12 @@ pub(crate) fn parse_catalog_table_pointer(path: &str, bytes: &[u8]) -> Result<Ca
                 detail: format!("{err:#}"),
             }
         })?;
+        pointer
+            .validate()
+            .map_err(|err| S3CasError::CorruptPointer {
+                path: path.to_owned(),
+                detail: format!("{err:#}"),
+            })?;
         Ok(CatalogTablePointer::Generic(pointer))
     }
 }

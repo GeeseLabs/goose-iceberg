@@ -1380,3 +1380,153 @@ mod local_cas_tests {
         Ok(())
     }
 }
+
+#[test]
+fn generic_table_pointer_schema_roundtrip_and_negative_bounds() -> Result<()> {
+    use goose_iceberg_catalog::GenericColumnSpec;
+
+    // 1. Wire compatibility: `schema: None` omits `"schema"` key; legacy JSON without `"schema"`
+    //    decodes to `None`; omitted `"nullable"` defaults to `true`.
+    let plain = GenericTablePointer::new(
+        "parquet",
+        "11111111-1111-4111-8111-111111111111",
+        "s3://bucket/wh/ns/pq",
+        BTreeMap::new(),
+    )?;
+    assert_eq!(plain.schema(), None);
+    let plain_json = serde_json::to_value(&plain)?;
+    assert!(plain_json.get("schema").is_none(), "{plain_json}");
+    let decoded_plain: GenericTablePointer = serde_json::from_value(plain_json)?;
+    assert_eq!(decoded_plain, plain);
+
+    let cols = vec![
+        GenericColumnSpec::new("id", "BIGINT", false),
+        GenericColumnSpec::new("ts", "TIMESTAMP", true),
+        GenericColumnSpec::new("amount", "DECIMAL(10, 2)", true),
+    ];
+    let typed = GenericTablePointer::with_generated_uuid(
+        "jsonl",
+        format!("{WAREHOUSE}/raw/events"),
+        BTreeMap::from([("owner".into(), "analytics".into())]),
+    )?
+    .with_schema(cols.clone());
+    typed.validate()?;
+    assert_eq!(typed.schema(), Some(cols.as_slice()));
+
+    let raw_default_nullable = serde_json::json!({
+        "format_version": 1,
+        "format": "csv",
+        "table_uuid": "22222222-2222-4222-8222-222222222222",
+        "location": "s3://bucket/wh/ns/items",
+        "schema": [{"name": "label", "data_type": "VARCHAR"}]
+    });
+    let decoded_default: GenericTablePointer = serde_json::from_value(raw_default_nullable)?;
+    assert_eq!(
+        decoded_default.schema(),
+        Some([GenericColumnSpec::new("label", "VARCHAR", true)].as_slice())
+    );
+
+    // 2. End-to-end persistence across `S3CasCatalog` (and `LocalCatalog` when enabled).
+    let store = MemCasStore::new();
+    let s3_cat = S3CasCatalog::new(WAREHOUSE, store.clone())?;
+    let ns = Namespace::single("raw")?;
+    s3_cat.create_namespace(&ns, BTreeMap::new())?;
+    let id = TableIdent::new(ns.clone(), "events")?;
+    let created = s3_cat.create_generic_table(&id, &typed)?;
+    assert_eq!(created.pointer.schema(), Some(cols.as_slice()));
+
+    let prop_updated = s3_cat.update_generic_table_properties(
+        &id,
+        Some(&created.etag),
+        BTreeMap::from([("tier".into(), "bronze".into())]),
+        &[],
+    )?;
+    assert_eq!(prop_updated.table.pointer.schema(), Some(cols.as_slice()));
+
+    let renamed_id = TableIdent::new(ns.clone(), "events_v2")?;
+    let renamed = s3_cat.rename_generic_table(&id, &renamed_id)?;
+    assert_eq!(renamed.pointer.schema(), Some(cols.as_slice()));
+
+    let next_cols = vec![
+        GenericColumnSpec::new("id", "BIGINT", false),
+        GenericColumnSpec::new("flag", "BOOLEAN", false),
+    ];
+    let replaced_ptr = GenericTablePointer::new(
+        "jsonl",
+        &renamed.pointer.table_uuid,
+        &renamed.pointer.location,
+        renamed.pointer.properties.clone(),
+    )?
+    .with_schema(next_cols.clone());
+    let replaced = s3_cat.replace_generic_table(&renamed_id, &renamed.etag, &replaced_ptr)?;
+    assert_eq!(replaced.pointer.schema(), Some(next_cols.as_slice()));
+
+    #[cfg(feature = "local")]
+    {
+        let dir = tempfile::tempdir()?;
+        let local_cat = goose_iceberg_catalog::LocalCatalog::new(dir.path())?;
+        let local_ptr = GenericTablePointer::with_generated_uuid(
+            "csv",
+            local_cat.default_table_location(&id)?,
+            BTreeMap::new(),
+        )?
+        .with_schema(cols.clone());
+        let local_created = local_cat.create_generic_table(&id, &local_ptr)?;
+        assert_eq!(
+            local_cat.load_generic_table(&id)?.pointer.schema(),
+            Some(cols.as_slice())
+        );
+        let local_updated = local_cat.update_generic_table_properties(
+            &id,
+            Some(&local_created.etag),
+            BTreeMap::from([("k".into(), "v".into())]),
+            &[],
+        )?;
+        assert_eq!(local_updated.table.pointer.schema(), Some(cols.as_slice()));
+    }
+
+    // 3. Negative bounds: empty schema vector or empty/NUL column name or data_type rejected both
+    //    programmatically and when reading a corrupted pointer from object storage.
+    for bad_schema in [
+        vec![],
+        vec![GenericColumnSpec::new("", "BIGINT", true)],
+        vec![GenericColumnSpec::new("a\0b", "BIGINT", true)],
+        vec![GenericColumnSpec::new("id", "   ", true)],
+        vec![GenericColumnSpec::new("id", "BIG\0INT", true)],
+    ] {
+        let bad_ptr = GenericTablePointer::with_generated_uuid(
+            "jsonl",
+            format!("{WAREHOUSE}/raw/bad"),
+            BTreeMap::new(),
+        )?
+        .with_schema(bad_schema.clone());
+        assert!(
+            bad_ptr.validate().is_err(),
+            "expected invalid schema rejection for {bad_schema:?}"
+        );
+        assert!(
+            s3_cat
+                .create_generic_table(&TableIdent::new(ns.clone(), "bad")?, &bad_ptr)
+                .is_err()
+        );
+    }
+
+    store.put(
+        &format!("{WAREHOUSE}/_catalog/tables/raw/corrupt_schema.json"),
+        format!(
+            r#"{{"format_version":1,"format":"jsonl","table_uuid":"u-1","location":"{WAREHOUSE}/raw/c","schema":[]}}"#
+        )
+        .as_bytes(),
+    )?;
+    let corrupt_err = s3_cat
+        .load_generic_table(&TableIdent::new(ns, "corrupt_schema")?)
+        .unwrap_err();
+    assert!(
+        matches!(
+            corrupt_err.downcast_ref::<S3CasError>(),
+            Some(S3CasError::CorruptPointer { .. })
+        ),
+        "unexpected error: {corrupt_err:#}"
+    );
+    Ok(())
+}
