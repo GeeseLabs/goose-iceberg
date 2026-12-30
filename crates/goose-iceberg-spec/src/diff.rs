@@ -18,14 +18,13 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
-use anyhow::ensure;
-
 use crate::Entry;
 use crate::Summary;
 use crate::TableMetadata;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::bail;
+use crate::error::ensure;
 use crate::location::object_key;
 
 /// File-level delta between two Iceberg snapshots along a verified ancestor chain.

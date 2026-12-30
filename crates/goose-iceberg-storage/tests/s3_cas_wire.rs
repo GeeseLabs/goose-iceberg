@@ -360,7 +360,7 @@ fn append_snapshot(
     snapshot_id: i64,
     attempt: usize,
     worker: usize,
-) -> Result<TableMetadata> {
+) -> goose_iceberg_catalog::Result<TableMetadata> {
     let location = prior.json()["location"].as_str().unwrap();
     let seq = prior.json()["last-sequence-number"].as_u64().unwrap() + 1;
     let base = format!("{location}/metadata/snap-{snapshot_id}-{attempt}");
@@ -396,7 +396,7 @@ fn append_snapshot(
         &snap.manifest_list,
         &manifest::encode_list(&snap, &list, [5; 16])?,
     )?;
-    prior.with_snapshot(&snap)
+    Ok(prior.with_snapshot(&snap)?)
 }
 
 #[test]
@@ -489,7 +489,7 @@ fn opendal_s3_cas_end_to_end_and_eight_concurrent_writers() -> Result<()> {
                                 attempt += 1;
                                 assert!(attempt < 256, "exceeded retry budget over mock S3");
                             }
-                            Err(err) => return Err(err),
+                            Err(err) => return Err(err.into()),
                         }
                     }
                 }

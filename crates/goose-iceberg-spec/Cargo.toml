@@ -21,7 +21,6 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 apache-avro.workspace = true
 crc32fast.workspace = true
 percent-encoding.workspace = true
@@ -30,6 +29,9 @@ serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
 
 [lints]
 workspace = true

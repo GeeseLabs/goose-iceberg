@@ -33,10 +33,6 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
-use anyhow::ensure;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::ViewMetadata;
 use percent_encoding::AsciiSet;
@@ -62,6 +58,12 @@ use crate::ViewCatalog;
 use crate::WriteOrigin;
 use crate::check_managed_table_write;
 use crate::check_managed_write;
+use crate::error::CatalogStoreError;
+use crate::error::CatalogStoreErrorKind;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::bail;
+use crate::error::ensure;
 use crate::table_properties;
 use crate::validate_transition_with_options;
 
@@ -124,6 +126,10 @@ pub trait CasObjectStore: ObjectIO {
         match self.get_with_etag(key).map_err(S3CasError::from) {
             Ok(object) => Ok(object.is_some()),
             Err(S3CasError::NotFound(_)) => Ok(false),
+            Err(S3CasError::Store {
+                kind: CatalogStoreErrorKind::NotFound,
+                ..
+            }) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -255,6 +261,13 @@ impl fmt::Display for TableIdent {
 pub enum S3CasError {
     NotFound(String),
     Operation(String),
+    /// Structured backing-store failure preserving [`CatalogStoreErrorKind`] and optional
+    /// caller-assigned numeric code without string smuggling.
+    Store {
+        kind: CatalogStoreErrorKind,
+        code: Option<u32>,
+        message: String,
+    },
     Uncertain(String),
     Ownership(CatalogError),
     InvalidIdentifier(String),
@@ -275,6 +288,58 @@ pub enum S3CasError {
         path: String,
         detail: String,
     },
+    /// The catalog pointer exists, but the immutable Iceberg `TableMetadata` object it references
+    /// is missing on storage.
+    MissingMetadata {
+        table: TableIdent,
+        metadata_location: String,
+        detail: String,
+    },
+    /// The referenced Iceberg `TableMetadata` object failed JSON or spec validation.
+    InvalidMetadata {
+        path: String,
+        detail: String,
+    },
+}
+
+impl S3CasError {
+    /// Structured [`CatalogStoreErrorKind`] corresponding to this [`S3CasError`].
+    pub const fn kind(&self) -> CatalogStoreErrorKind {
+        match self {
+            Self::NotFound(_) | Self::NamespaceNotFound(_) | Self::TableNotFound(_) => {
+                CatalogStoreErrorKind::NotFound
+            }
+            Self::Store { kind, .. } => *kind,
+            Self::Uncertain(_) => CatalogStoreErrorKind::CommitUnknown,
+            Self::Ownership(cat) => match cat {
+                CatalogError::AlreadyExists(_) | CatalogError::CommitConflict { .. } => {
+                    CatalogStoreErrorKind::Conflict
+                }
+                CatalogError::AmbiguousIdentifier(_) => CatalogStoreErrorKind::InvalidInput,
+                CatalogError::NotFound(_) => CatalogStoreErrorKind::NotFound,
+                CatalogError::OwnershipConflict { .. } => CatalogStoreErrorKind::AccessDenied,
+            },
+            Self::InvalidIdentifier(_) | Self::NamespaceNotEmpty(_) => {
+                CatalogStoreErrorKind::InvalidInput
+            }
+            Self::NamespaceAlreadyExists(_)
+            | Self::TableAlreadyExists(_)
+            | Self::CommitConflict { .. }
+            | Self::NamespaceConflict { .. } => CatalogStoreErrorKind::Conflict,
+            Self::CorruptPointer { .. }
+            | Self::MissingMetadata { .. }
+            | Self::InvalidMetadata { .. } => CatalogStoreErrorKind::DataCorruption,
+            Self::Operation(_) => CatalogStoreErrorKind::Internal,
+        }
+    }
+
+    /// Optional caller-assigned numeric code carried by [`Self::Store`].
+    pub const fn code(&self) -> Option<u32> {
+        match self {
+            Self::Store { code, .. } => *code,
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for S3CasError {
@@ -282,6 +347,7 @@ impl fmt::Display for S3CasError {
         match self {
             Self::NotFound(path) => write!(f, "object not found: {path}"),
             Self::Operation(detail) => f.write_str(detail),
+            Self::Store { message, .. } => f.write_str(message),
             Self::Uncertain(detail) => write!(f, "publication uncertain: {detail}"),
             Self::Ownership(error) => error.fmt(f),
             Self::InvalidIdentifier(detail) => write!(f, "invalid catalog identifier: {detail}"),
@@ -307,22 +373,39 @@ impl fmt::Display for S3CasError {
             Self::CorruptPointer { path, detail } => {
                 write!(f, "corrupt catalog object at {path}: {detail}")
             }
+            Self::MissingMetadata {
+                metadata_location,
+                detail,
+                ..
+            } => {
+                write!(
+                    f,
+                    "Missing Iceberg TableMetadata {metadata_location}: {detail}"
+                )
+            }
+            Self::InvalidMetadata { path, detail } => {
+                write!(f, "Failed to parse Iceberg TableMetadata {path}: {detail}")
+            }
         }
     }
 }
 
 impl std::error::Error for S3CasError {}
 
-impl From<anyhow::Error> for S3CasError {
-    fn from(error: anyhow::Error) -> Self {
-        if error.is::<DurabilityUncertain>() {
-            Self::Uncertain(format!("{error:#}"))
-        } else if let Some(err) = error.downcast_ref::<CatalogError>() {
-            Self::Ownership(err.clone())
+impl From<CatalogStoreError> for S3CasError {
+    fn from(error: CatalogStoreError) -> Self {
+        if error.is_uncertain() {
+            Self::Uncertain(error.to_string())
+        } else if let Some(cas) = error.as_s3_cas_error() {
+            cas.clone()
+        } else if let Some(cat) = error.as_catalog_error() {
+            Self::Ownership(cat.clone())
         } else {
-            error
-                .downcast::<Self>()
-                .unwrap_or_else(|e| Self::Operation(format!("{e:#}")))
+            Self::Store {
+                kind: error.kind(),
+                code: error.code(),
+                message: error.message().to_owned(),
+            }
         }
     }
 }
@@ -721,14 +804,7 @@ impl S3CasCatalog {
         match self.store.get_with_etag(&path) {
             Ok(Some(obj)) => Ok(Some(parse_catalog_meta(&path, &obj.bytes)?)),
             Ok(None) => Ok(None),
-            Err(err)
-                if matches!(
-                    err.downcast_ref::<S3CasError>(),
-                    Some(S3CasError::NotFound(_))
-                ) =>
-            {
-                Ok(None)
-            }
+            Err(err) if err.kind() == CatalogStoreErrorKind::NotFound => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -1066,8 +1142,24 @@ impl S3CasCatalog {
         let pointer_path = self.table_pointer_path(ident);
         match pointer {
             CatalogTablePointer::Iceberg(pointer) => {
-                let raw_metadata = self.store.get(&pointer.metadata_location)?;
-                let metadata = TableMetadata::parse(&raw_metadata)?;
+                let raw_metadata = match self.store.get(&pointer.metadata_location) {
+                    Ok(bytes) => bytes,
+                    Err(err) if err.kind() == CatalogStoreErrorKind::NotFound => {
+                        return Err(S3CasError::MissingMetadata {
+                            table: ident.clone(),
+                            metadata_location: pointer.metadata_location,
+                            detail: err.to_string(),
+                        }
+                        .into());
+                    }
+                    Err(err) => return Err(err),
+                };
+                let metadata = TableMetadata::parse(&raw_metadata).map_err(|err| {
+                    S3CasError::InvalidMetadata {
+                        path: pointer.metadata_location.clone(),
+                        detail: err.to_string(),
+                    }
+                })?;
                 let metadata_uuid = extract_table_uuid(&metadata)?;
                 if metadata_uuid != pointer.table_uuid {
                     return Err(S3CasError::CorruptPointer {
@@ -1621,8 +1713,23 @@ impl S3CasCatalog {
             .get_with_etag(&pointer_path)?
             .ok_or_else(|| S3CasError::TableNotFound(ident.clone()))?;
         let pointer = parse_table_pointer(&pointer_path, &obj.bytes)?;
-        let raw_metadata = self.store.get(&pointer.metadata_location)?;
-        let metadata = TableMetadata::parse(&raw_metadata)?;
+        let raw_metadata = match self.store.get(&pointer.metadata_location) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == CatalogStoreErrorKind::NotFound => {
+                return Err(S3CasError::MissingMetadata {
+                    table: ident.clone(),
+                    metadata_location: pointer.metadata_location,
+                    detail: err.to_string(),
+                }
+                .into());
+            }
+            Err(err) => return Err(err),
+        };
+        let metadata =
+            TableMetadata::parse(&raw_metadata).map_err(|err| S3CasError::InvalidMetadata {
+                path: pointer.metadata_location.clone(),
+                detail: err.to_string(),
+            })?;
         let metadata_uuid = extract_table_uuid(&metadata)?;
         if metadata_uuid != pointer.table_uuid {
             return Err(S3CasError::CorruptPointer {
@@ -2846,14 +2953,14 @@ pub(crate) fn parse_catalog_table_pointer(path: &str, bytes: &[u8]) -> Result<Ca
         pointer.location = normalize_table_location(&pointer.location).map_err(|err| {
             S3CasError::CorruptPointer {
                 path: path.to_owned(),
-                detail: format!("{err:#}"),
+                detail: err.to_string(),
             }
         })?;
         pointer
             .validate()
             .map_err(|err| S3CasError::CorruptPointer {
                 path: path.to_owned(),
-                detail: format!("{err:#}"),
+                detail: err.to_string(),
             })?;
         Ok(CatalogTablePointer::Generic(pointer))
     }

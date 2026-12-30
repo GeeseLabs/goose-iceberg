@@ -18,7 +18,6 @@ use std::sync::Barrier;
 use std::sync::Mutex;
 
 use anyhow::Result;
-use anyhow::bail;
 use goose_iceberg_catalog::CATALOG_META_ENGINE;
 use goose_iceberg_catalog::CATALOG_META_FORMAT_VERSION;
 use goose_iceberg_catalog::CasObjectStore;
@@ -93,29 +92,35 @@ impl MemCasStore {
 }
 
 impl ObjectIO for MemCasStore {
-    fn validate_object_path(&self, path: &str) -> Result<()> {
+    fn validate_object_path(&self, path: &str) -> goose_iceberg_catalog::Result<()> {
         if !path.starts_with("s3://lake/") || path.contains("..") {
-            bail!("invalid object path: {path}");
+            return Err(goose_iceberg_catalog::CatalogStoreError::invalid_input(
+                format!("invalid object path: {path}"),
+            ));
         }
         Ok(())
     }
 
-    fn get(&self, path: &str) -> Result<Vec<u8>> {
+    fn get(&self, path: &str) -> goose_iceberg_catalog::Result<Vec<u8>> {
         let guard = self.state.lock().unwrap();
         match guard.objects.get(path) {
             Some((_, bytes)) => Ok(bytes.clone()),
-            None => bail!("not found: {path}"),
+            None => Err(goose_iceberg_catalog::CatalogStoreError::not_found(
+                format!("not found: {path}"),
+            )),
         }
     }
 
-    fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
+    fn put(&self, path: &str, bytes: &[u8]) -> goose_iceberg_catalog::Result<()> {
         self.validate_object_path(path)?;
         let mut guard = self.state.lock().unwrap();
         if let Some((_, existing)) = guard.objects.get(path) {
             if existing.as_slice() == bytes {
                 return Ok(());
             }
-            bail!("immutable object already exists: {path}");
+            return Err(goose_iceberg_catalog::CatalogStoreError::conflict(format!(
+                "immutable object already exists: {path}"
+            )));
         }
         guard.next_etag += 1;
         let etag = format!("\"etag-{}\"", guard.next_etag);
@@ -127,7 +132,7 @@ impl ObjectIO for MemCasStore {
 }
 
 impl CasObjectStore for MemCasStore {
-    fn get_with_etag(&self, path: &str) -> Result<Option<VersionedObject>> {
+    fn get_with_etag(&self, path: &str) -> goose_iceberg_catalog::Result<Option<VersionedObject>> {
         self.validate_object_path(path)?;
         let guard = self.state.lock().unwrap();
         Ok(guard
@@ -139,7 +144,11 @@ impl CasObjectStore for MemCasStore {
             }))
     }
 
-    fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> Result<ConditionalWrite> {
+    fn put_if_not_exists(
+        &self,
+        path: &str,
+        bytes: &[u8],
+    ) -> goose_iceberg_catalog::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
         let mut hook = None;
         let result = {
@@ -170,7 +179,7 @@ impl CasObjectStore for MemCasStore {
         path: &str,
         expected_etag: &str,
         bytes: &[u8],
-    ) -> Result<ConditionalWrite> {
+    ) -> goose_iceberg_catalog::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
         let mut guard = self.state.lock().unwrap();
         match guard.objects.get(path) {
@@ -186,15 +195,23 @@ impl CasObjectStore for MemCasStore {
         }
     }
 
-    fn delete(&self, path: &str) -> Result<()> {
+    fn delete(&self, path: &str) -> goose_iceberg_catalog::Result<()> {
         self.validate_object_path(path)?;
         self.state.lock().unwrap().objects.remove(path);
         Ok(())
     }
 
-    fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite> {
+    fn delete_if_match(
+        &self,
+        path: &str,
+        expected_etag: &str,
+    ) -> goose_iceberg_catalog::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
-        anyhow::ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+        if expected_etag.is_empty() {
+            return Err(goose_iceberg_catalog::CatalogStoreError::invalid_input(
+                "expected ETag cannot be empty",
+            ));
+        }
         let hook = {
             let mut guard = self.state.lock().unwrap();
             if let Some((suffix, _)) = guard.before_delete_if_match.as_ref()
@@ -220,7 +237,7 @@ impl CasObjectStore for MemCasStore {
         }
     }
 
-    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+    fn list_prefix(&self, prefix: &str) -> goose_iceberg_catalog::Result<Vec<String>> {
         let guard = self.state.lock().unwrap();
         Ok(guard
             .objects
@@ -232,13 +249,13 @@ impl CasObjectStore for MemCasStore {
 }
 
 fn empty_iceberg_metadata(location: &str, uuid: &str) -> Result<TableMetadata> {
-    TableMetadata::new(
+    Ok(TableMetadata::new(
         3,
         uuid,
         location,
         1_700_000_000_000,
         &[Field::new(1, "id", "long", true)],
-    )
+    )?)
 }
 
 fn sample_view_request(ns: &[&str]) -> CreateViewRequest {
@@ -688,7 +705,7 @@ fn s3_cas_generic_formats_crud_if_match_conflicts_and_mixed_listing() -> Result<
                                 err.downcast_ref::<S3CasError>(),
                                 Some(S3CasError::CommitConflict { .. })
                             ) => {}
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(err.into()),
                     }
                 }
             }));

@@ -15,18 +15,22 @@
 //! Apply sequence, partition and target constraints before reading row masks.
 use std::collections::BTreeSet;
 
-use anyhow::Result;
-use anyhow::ensure;
-
 use crate::Entry;
 use crate::Field;
 use crate::TableMetadata;
+use crate::error::Result;
+use crate::error::SpecErrorKind;
+use crate::error::ensure;
 use crate::location::object_key;
 use crate::puffin::Roaring64Bitmap;
 
 pub fn equality_fields(table: &TableMetadata, ids: &[i32]) -> Result<Vec<Field>> {
     let mut seen = BTreeSet::new();
-    ensure!(!ids.is_empty(), "empty equality IDs");
+    ensure!(
+        !ids.is_empty(),
+        SpecErrorKind::InvalidDelete,
+        "empty equality IDs"
+    );
     ids.iter()
         .map(|id| {
             let f = table.historical_field(*id)?;
@@ -36,6 +40,7 @@ pub fn equality_fields(table: &TableMetadata, ids: &[i32]) -> Result<Vec<Field>>
                         ty,
                         "double" | "float" | "unknown" | "variant"
                     )),
+                SpecErrorKind::InvalidDelete,
                 "invalid equality ID"
             );
             Ok(f.clone())
@@ -46,6 +51,7 @@ pub fn equality_fields(table: &TableMetadata, ids: &[i32]) -> Result<Vec<Field>>
 pub fn applies(data: &Entry, delete: &Entry) -> Result<bool> {
     ensure!(
         data.content == 0 && matches!(delete.content, 1 | 2),
+        SpecErrorKind::InvalidDelete,
         "expected data and delete"
     );
     let same = data.spec_id == delete.spec_id && data.partition == delete.partition;
@@ -74,6 +80,7 @@ pub fn plan<'a>(
         if d.offset.is_some() {
             ensure!(
                 !vector && d.content == 1 && d.reference.is_some(),
+                SpecErrorKind::InvalidDelete,
                 "invalid or duplicate deletion vector"
             );
             vector = true;
@@ -88,7 +95,11 @@ pub fn plan<'a>(
 
 pub fn add_position(mask: &mut Roaring64Bitmap, pos: i64, rows: u64) -> Result<()> {
     let p = u64::try_from(pos)?;
-    ensure!(p < rows, "position outside file");
+    ensure!(
+        p < rows,
+        SpecErrorKind::InvalidDelete,
+        "position outside file"
+    );
     mask.insert(p);
     Ok(())
 }

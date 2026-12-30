@@ -13,11 +13,14 @@
 // limitations under the License.
 
 //! Remote locations are opaque. In particular, never run S3 keys through a path normalizer.
-use anyhow::Result;
-use anyhow::ensure;
 use percent_encoding::CONTROLS;
 use percent_encoding::percent_decode_str;
 use percent_encoding::utf8_percent_encode;
+
+use crate::error::Result;
+use crate::error::SpecErrorKind;
+use crate::error::bail;
+use crate::error::ensure;
 
 pub fn local_path(location: &str) -> Result<String> {
     let path = if let Some(path) = location.strip_prefix("file://") {
@@ -28,6 +31,7 @@ pub fn local_path(location: &str) -> Result<String> {
                     .as_bytes()
                     .get(..2)
                     .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))),
+            SpecErrorKind::InvalidLocation,
             "invalid file URI"
         );
         percent_decode_str(path).decode_utf8()?
@@ -42,13 +46,17 @@ pub fn local_path(location: &str) -> Result<String> {
 fn canonical_path(path: &str) -> Result<String> {
     ensure!(
         path.starts_with('/') && !path.contains('\0'),
+        SpecErrorKind::InvalidLocation,
         "invalid local path"
     );
     let mut canonical = String::new();
     for part in path.split('/') {
         match part {
             "" | "." => continue,
-            ".." => anyhow::bail!("parent component in local path"),
+            ".." => bail!(
+                SpecErrorKind::InvalidLocation,
+                "parent component in local path"
+            ),
             _ => {
                 canonical.push('/');
                 canonical.push_str(part);
@@ -92,8 +100,13 @@ pub fn duckdb_location(path: &str) -> Result<String> {
         format!("file://{path}")
     })
 }
+
 pub fn object_key(location: &str) -> Result<String> {
-    ensure!(!location.is_empty(), "empty location");
+    ensure!(
+        !location.is_empty(),
+        SpecErrorKind::InvalidLocation,
+        "empty location"
+    );
     if location.starts_with("file://") || location.starts_with('/') {
         local_path(location)
     } else {

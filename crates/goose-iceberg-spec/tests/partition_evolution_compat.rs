@@ -911,12 +911,12 @@ fn avro_escaping_logical_type_matrix_empty_r102_and_promoted_drop() -> Result<()
         manifest::allocate_list(&tl, &mut s, &mut l)?;
         let lb = manifest::encode_list(&s, &l, [sid as u8; 16])?;
         let tn = tl.with_snapshot(&s)?;
-        manifest::decode(
+        Ok(manifest::decode(
             &tn,
             &s,
             &lb,
             &BTreeMap::from([(l[0].manifest_path.clone(), bytes)]),
-        )
+        )?)
     };
 
     // Valid: reordered `r102`, object-form bare `{"type":"long"}`, `local-timestamp-micros` on

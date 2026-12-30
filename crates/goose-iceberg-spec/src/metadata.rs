@@ -19,9 +19,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::ensure;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -29,6 +26,10 @@ use serde_json::json;
 
 use crate::Field;
 use crate::Schema;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::bail;
+use crate::error::ensure;
 use crate::schema::columns;
 use crate::schema::max_field_id;
 use crate::transform::Transform;
@@ -83,7 +84,7 @@ impl Snapshot {
                     .context("row ID overflow")?;
                 Ok(Some(first..end))
             }
-            _ => anyhow::bail!("incomplete snapshot row ID allocation"),
+            _ => bail!("incomplete snapshot row ID allocation"),
         }
     }
 }

@@ -17,10 +17,8 @@
 //! Decode the list first, then supply the referenced OCF objects in list order.
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fmt;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::ensure;
 use serde_json::Value;
 use serde_json::json;
 
@@ -33,12 +31,18 @@ use apache_avro::schema::ResolvedSchema;
 use apache_avro::types::Value as Datum;
 use partition::PartitionField;
 pub use partition::avro_partition_names;
+pub use partition::decimal_fixed_width;
 pub use stats::ColumnStats;
 pub use stats::PartitionFieldSummary;
 
 use crate::Literal;
 use crate::Snapshot;
 use crate::TableMetadata as Table;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::SpecError;
+use crate::error::bail;
+use crate::error::ensure;
 use crate::location::object_key;
 
 #[derive(Default)]
@@ -208,7 +212,7 @@ fn long(input: &mut &[u8]) -> Result<i64> {
             return Ok(((n >> 1) as i64) ^ -((n & 1) as i64));
         }
     }
-    anyhow::bail!("invalid Avro varint")
+    bail!("invalid Avro varint")
 }
 fn sized<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
     let len = long(input)?.try_into()?;
@@ -283,7 +287,7 @@ impl<'a> Container<'a> {
             Some(_) => self
                 .header("avro.codec")?
                 .parse::<apache_avro::Codec>()
-                .map_err(|_| anyhow::anyhow!("unsupported Avro codec"))?,
+                .map_err(|_| SpecError::manifest("unsupported Avro codec"))?,
         };
         let mut input = self.blocks;
         let mut records = Vec::new();
@@ -774,7 +778,7 @@ struct Record(Vec<(String, Datum)>);
 impl Record {
     fn new(value: Datum) -> Result<Self> {
         let Datum::Record(fields) = value else {
-            anyhow::bail!("expected Avro record")
+            bail!("expected Avro record")
         };
         Ok(Self(fields))
     }
@@ -794,7 +798,7 @@ impl Record {
             Datum::Null => return Ok(None),
             Datum::Long(n) => n,
             Datum::Int(n) => i64::from(n),
-            _ => anyhow::bail!("invalid Iceberg {name}"),
+            _ => bail!("invalid Iceberg {name}"),
         };
         Ok(Some(
             T::try_from(n)
@@ -810,7 +814,7 @@ impl Record {
 
     fn string(&mut self, name: &str) -> Result<String> {
         let Datum::String(s) = self.take(name) else {
-            anyhow::bail!("invalid Iceberg {name}")
+            bail!("invalid Iceberg {name}")
         };
         Ok(s)
     }
@@ -844,7 +848,7 @@ pub fn decode_list(snap: &Snapshot, bytes: &[u8]) -> Result<Vec<ManifestFile>> {
                 key_metadata: match r.take("key_metadata") {
                     Datum::Null => None,
                     Datum::Bytes(bytes) => Some(bytes),
-                    _ => anyhow::bail!("invalid key metadata"),
+                    _ => bail!("invalid key metadata"),
                 },
             };
             ensure!(
@@ -1304,7 +1308,7 @@ impl ManifestBody {
                 let reference: Option<String> = match d.take("referenced_data_file") {
                     Datum::Null => None,
                     Datum::String(path) => Some(path),
-                    _ => anyhow::bail!("invalid delete reference"),
+                    _ => bail!("invalid delete reference"),
                 };
                 ensure!(
                     reference
@@ -1326,14 +1330,14 @@ impl ManifestBody {
                             .into_iter()
                             .map(|v| match v {
                                 Datum::Int(id) => Ok(id),
-                                _ => anyhow::bail!("invalid equality ID"),
+                                _ => bail!("invalid equality ID"),
                             })
                             .collect::<Result<Vec<_>>>()?;
                         crate::deletes::equality_fields(table, &ids)?;
                         ids
                     }
                     (0 | 1, Datum::Null) => Vec::new(),
-                    _ => anyhow::bail!("unexpected equality IDs"),
+                    _ => bail!("unexpected equality IDs"),
                 };
 
                 file.path = path;
@@ -1531,7 +1535,7 @@ fn validate_body(
                 );
                 None
             }
-            _ => anyhow::bail!("unsupported file format"),
+            _ => bail!("unsupported file format"),
         };
         if let (Some(_), Some(target)) = (offset, reference) {
             ensure!(
@@ -1626,19 +1630,19 @@ pub fn decode_with_writers(
     objects: &BTreeMap<String, Vec<u8>>,
 ) -> Result<DecodedSnapshot> {
     decode_predecoded(table, snap, &decode_list(snap, list)?, |path| {
-        Ok(objects.get(path).context("missing manifest")?.as_slice())
+        Ok::<_, SpecError>(objects.get(path).context("missing manifest")?.as_slice())
     })
 }
 
 /// Validate descriptors already read by [`decode_list`] and their manifest bodies.
-pub fn decode_predecoded<'a>(
+pub fn decode_predecoded<'a, E: fmt::Display>(
     table: &Table,
     snap: &Snapshot,
     list: &[ManifestFile],
-    mut get: impl FnMut(&str) -> Result<&'a [u8]>,
+    mut get: impl FnMut(&str) -> std::result::Result<&'a [u8], E>,
 ) -> Result<DecodedSnapshot> {
     assemble(table, snap, list, |m| {
-        let bytes = get(&m.manifest_path)?;
+        let bytes = get(&m.manifest_path).map_err(|e| SpecError::manifest(e.to_string()))?;
         Ok((bytes, decode_manifest_one(table, snap, m, bytes)?))
     })
 }
@@ -1658,14 +1662,15 @@ impl<'a> ManifestCache<'a> {
         }
     }
 
-    pub fn decode(
+    pub fn decode<E: fmt::Display>(
         &mut self,
         snap: &Snapshot,
         list: &[ManifestFile],
-        mut get: impl FnMut(&str) -> Result<(&'a str, &'a [u8])>,
+        mut get: impl FnMut(&str) -> std::result::Result<(&'a str, &'a [u8]), E>,
     ) -> Result<DecodedSnapshot> {
         assemble(self.table, snap, list, |m| {
-            let (key, bytes) = get(&m.manifest_path)?;
+            let (key, bytes) =
+                get(&m.manifest_path).map_err(|e| SpecError::manifest(e.to_string()))?;
             let (bytes, body) = match self.bodies.entry(key) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
@@ -1823,7 +1828,7 @@ pub fn encode_manifest(
                     && offset.checked_add(len).is_some_and(|end| end <= entry.size),
                 "invalid DV range"
             ),
-            _ => anyhow::bail!("incomplete DV descriptor"),
+            _ => bail!("incomplete DV descriptor"),
         }
         if entry.content == 2 {
             crate::deletes::equality_fields(table, &entry.equality_ids)?;

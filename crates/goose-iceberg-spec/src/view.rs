@@ -18,13 +18,13 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::ensure;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::Schema;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::ensure;
 
 /// Apache Iceberg View specification format version supported by this crate.
 pub const VIEW_FORMAT_VERSION: u32 = 1;

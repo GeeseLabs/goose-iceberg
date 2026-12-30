@@ -72,10 +72,15 @@ pub(super) struct PartitionField<'a> {
     promoted: &'a str,
 }
 
-pub(super) fn decimal_width(precision: u8) -> usize {
-    // Minimal signed two's-complement width for the full precision.
+/// Minimal signed two's-complement byte width required to represent `precision` decimal digits
+/// (Apache Iceberg Avro `fixed` decimal representation).
+pub fn decimal_fixed_width(precision: u8) -> usize {
     let bits = 128 - (10u128.pow(precision.into()) - 1).leading_zeros();
     (bits + 1).div_ceil(8) as usize
+}
+
+pub(super) fn decimal_width(precision: u8) -> usize {
+    decimal_fixed_width(precision)
 }
 
 impl<'a> PartitionField<'a> {
@@ -166,7 +171,7 @@ impl<'a> PartitionField<'a> {
     fn literal(&self, value: &Datum, avro_decimal_precision: Option<u8>) -> Result<Literal> {
         use Literal::*;
         let Datum::Union(_, value) = value else {
-            anyhow::bail!("expected optional partition value")
+            bail!("expected optional partition value")
         };
         Ok(match (self.writer, value.as_ref()) {
             (_, Datum::Null) => Null,
@@ -212,7 +217,7 @@ impl<'a> PartitionField<'a> {
                 ensure!(n.unsigned_abs() < 10u128.pow(p.into()), "decimal overflow");
                 Decimal(n)
             }
-            _ => anyhow::bail!("invalid partition value"),
+            _ => bail!("invalid partition value"),
         })
     }
 }
@@ -245,7 +250,7 @@ pub(super) fn read(
 ) -> Result<BTreeMap<String, Literal>> {
     fn member<'a>(record: &'a mut Datum, key: &str) -> Result<&'a mut Datum> {
         let Datum::Record(items) = record else {
-            anyhow::bail!("invalid record")
+            bail!("invalid record")
         };
         Ok(&mut items
             .iter_mut()
@@ -255,7 +260,7 @@ pub(super) fn read(
     }
     let partition = member(member(datum, "data_file")?, "partition")?;
     let Datum::Record(items) = std::mem::replace(partition, Datum::Null) else {
-        anyhow::bail!("invalid partition record")
+        bail!("invalid partition record")
     };
     ensure!(items.len() == fields.len(), "wrong partition width");
     let items: BTreeMap<_, _> = items.into_iter().collect();
@@ -314,7 +319,7 @@ pub(super) fn write(
                 ensure!(n.unsigned_abs() < 10u128.pow(p.into()), "decimal overflow");
                 body.0.extend(&n.to_be_bytes()[16 - decimal_width(p)..]);
             }
-            _ => anyhow::bail!("invalid partition type for {}", f.name),
+            _ => bail!("invalid partition type for {}", f.name),
         }
     }
     Ok(())

@@ -29,14 +29,14 @@ use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::manifest;
 use serde_json::json;
 
-fn empty(io: &LocalCatalog) -> Result<TableMetadata> {
-    TableMetadata::new(
+fn empty(io: &LocalCatalog) -> goose_iceberg_catalog::Result<TableMetadata> {
+    Ok(TableMetadata::new(
         3,
         "e7017fd8-37b4-47d6-a444-5288f14ba204",
         io.location(),
         0,
         &[Field::new(1, "id", "long", true)],
-    )
+    )?)
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn rebase_after_conflict() -> Result<()> {
         if let Some(table) = old {
             let mut meta = table.json().clone();
             meta["properties"]["owner"] = json!("second");
-            TableMetadata::validate(meta)
+            Ok(TableMetadata::validate(meta)?)
         } else {
             let table = empty(&io)?;
             assert_eq!(
@@ -307,7 +307,7 @@ fn stage_list(
 ) -> Result<TableMetadata> {
     manifest::allocate_list(t, &mut s, list)?;
     io.put(&s.manifest_list, &manifest::encode_list(&s, list, [2; 16])?)?;
-    t.with_snapshot(&s)
+    Ok(t.with_snapshot(&s)?)
 }
 
 fn expire(t: &TableMetadata, id: i64) -> Result<TableMetadata> {
@@ -318,7 +318,7 @@ fn expire(t: &TableMetadata, id: i64) -> Result<TableMetadata> {
             .unwrap()
             .retain(|s| s["snapshot-id"] != id);
     }
-    TableMetadata::validate(meta)
+    Ok(TableMetadata::validate(meta)?)
 }
 
 #[test]
@@ -586,7 +586,7 @@ fn without_score(t: &TableMetadata) -> Result<TableMetadata> {
     dropped["fields"].as_array_mut().unwrap().pop();
     meta["schemas"].as_array_mut().unwrap().push(dropped);
     meta["current-schema-id"] = json!(id);
-    TableMetadata::validate(meta)
+    Ok(TableMetadata::validate(meta)?)
 }
 
 fn drop_score(io: &LocalCatalog, required: bool) -> Result<TableMetadata> {
@@ -790,13 +790,13 @@ fn introduce_score(t: &TableMetadata) -> Result<TableMetadata> {
     meta["last-column-id"] = json!(2);
     meta["schemas"].as_array_mut().unwrap().push(added);
     meta["current-schema-id"] = json!(1);
-    TableMetadata::validate(meta)
+    Ok(TableMetadata::validate(meta)?)
 }
 
 fn restore_score(t: &TableMetadata) -> Result<TableMetadata> {
     let mut meta = t.json().clone();
     meta["current-schema-id"] = json!(1);
-    TableMetadata::validate(meta)
+    Ok(TableMetadata::validate(meta)?)
 }
 
 #[test]
@@ -1367,7 +1367,7 @@ fn retention_shared_manifests_and_delete_files() -> Result<()> {
             &live
                 .into_iter()
                 .map(|s| object_key(s))
-                .collect::<Result<_>>()?
+                .collect::<std::result::Result<_, _>>()?
         );
         let gone = &t.snapshots()[&1].manifest_list;
         let fresh = format!("{root}/data/staged");

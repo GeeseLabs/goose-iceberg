@@ -31,7 +31,7 @@ fn nested() -> Result<TableMetadata> {
         {"id":6,"name":"m","required":true,"type":{"type":"map","key-id":7,"key":"int",
             "value-id":8,"value":"float","value-required":false}}
     ]))?;
-    TableMetadata::new(2, UUID, "s3://lake", 0, &fields)
+    Ok(TableMetadata::new(2, UUID, "s3://lake", 0, &fields)?)
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn evolve(t: &TableMetadata, edit: impl FnOnce(&mut Value)) -> Result<TableMetad
     m["current-schema-id"] = schema["schema-id"].clone();
     m["last-column-id"] = json!(12);
     m["schemas"].as_array_mut().unwrap().push(schema);
-    TableMetadata::validate(m)
+    Ok(TableMetadata::validate(m)?)
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn evolution_preserves_collection_slots_and_struct_history() -> Result<()> {
         });
         assert!(
             revived
-                .and_then(|r| r.validate_schema_transition(Some(&dropped)))
+                .and_then(|r| Ok(r.validate_schema_transition(Some(&dropped))?))
                 .is_err()
         );
     }

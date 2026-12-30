@@ -21,9 +21,6 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::ensure;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::ViewMetadata;
 use goose_iceberg_spec::location::duckdb_location;
@@ -72,6 +69,10 @@ use super::s3_cas::parse_generic_table_pointer;
 use super::s3_cas::parse_namespace_record;
 use super::s3_cas::validate_ident;
 use super::s3_cas::validate_namespace;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::bail;
+use crate::error::ensure;
 
 pub struct LocalCatalog {
     root: PathBuf,
@@ -492,7 +493,7 @@ impl LocalCatalog {
             Uuid::new_v4()
         ));
         let text = dir.to_str().context("non-UTF8 table location")?;
-        duckdb_location(text)
+        Ok(duckdb_location(text)?)
     }
 
     /// Atomically create a namespace marker under `<warehouse>/_catalog/namespaces/`.
@@ -1347,7 +1348,7 @@ impl LocalCatalog {
         validate_ident(ident)?;
         let path = self.default_table_path(ident);
         let text = path.to_str().context("non-UTF8 view location")?;
-        duckdb_location(text)
+        Ok(duckdb_location(text)?)
     }
 
     /// Probe both object types and report conflicting pointers without choosing a winner.
@@ -1660,7 +1661,7 @@ impl Catalog for LocalCatalog {
                 return Ok(dir.join(alias).try_exists()?);
             }
         }
-        anyhow::bail!("no shared directory for local target locations")
+        bail!("no shared directory for local target locations")
     }
     fn load(&self) -> Result<Option<(String, Vec<u8>)>> {
         if !self.metadata().try_exists()? {

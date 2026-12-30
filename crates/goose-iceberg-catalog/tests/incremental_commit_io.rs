@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use anyhow::Context;
 use anyhow::Result;
 use goose_iceberg_catalog::retention::RetentionPolicy;
 use goose_iceberg_catalog::s3_cas::LoadedTable;
@@ -67,14 +66,17 @@ impl Store {
 }
 
 impl ObjectIO for Store {
-    fn get(&self, path: &str) -> Result<Vec<u8>> {
-        Ok(self.get_with_etag(path)?.context("missing object")?.bytes)
+    fn get(&self, path: &str) -> goose_iceberg_catalog::Result<Vec<u8>> {
+        Ok(self
+            .get_with_etag(path)?
+            .ok_or_else(|| goose_iceberg_catalog::CatalogStoreError::not_found("missing object"))?
+            .bytes)
     }
-    fn get_many(&self, paths: &[&str]) -> Result<Vec<Vec<u8>>> {
+    fn get_many(&self, paths: &[&str]) -> goose_iceberg_catalog::Result<Vec<Vec<u8>>> {
         self.batches.lock().unwrap().push(paths.len());
         paths.iter().map(|p| self.get(p)).collect()
     }
-    fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
+    fn put(&self, path: &str, bytes: &[u8]) -> goose_iceberg_catalog::Result<()> {
         assert!(matches!(
             self.write(path, None, bytes),
             ConditionalWrite::Written { .. }
@@ -83,21 +85,34 @@ impl ObjectIO for Store {
     }
 }
 impl CasObjectStore for Store {
-    fn get_with_etag(&self, path: &str) -> Result<Option<VersionedObject>> {
+    fn get_with_etag(&self, path: &str) -> goose_iceberg_catalog::Result<Option<VersionedObject>> {
         self.reads.lock().unwrap().push(path.into());
         Ok(self.files.lock().unwrap().get(path).cloned())
     }
-    fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> Result<ConditionalWrite> {
+    fn put_if_not_exists(
+        &self,
+        path: &str,
+        bytes: &[u8],
+    ) -> goose_iceberg_catalog::Result<ConditionalWrite> {
         Ok(self.write(path, None, bytes))
     }
-    fn put_if_match(&self, path: &str, expected: &str, bytes: &[u8]) -> Result<ConditionalWrite> {
+    fn put_if_match(
+        &self,
+        path: &str,
+        expected: &str,
+        bytes: &[u8],
+    ) -> goose_iceberg_catalog::Result<ConditionalWrite> {
         Ok(self.write(path, Some(expected), bytes))
     }
-    fn delete(&self, path: &str) -> Result<()> {
+    fn delete(&self, path: &str) -> goose_iceberg_catalog::Result<()> {
         self.files.lock().unwrap().remove(path);
         Ok(())
     }
-    fn delete_if_match(&self, path: &str, expected: &str) -> Result<ConditionalWrite> {
+    fn delete_if_match(
+        &self,
+        path: &str,
+        expected: &str,
+    ) -> goose_iceberg_catalog::Result<ConditionalWrite> {
         let mut files = self.files.lock().unwrap();
         match files.get(path) {
             Some(obj) if obj.etag == expected => {
@@ -117,7 +132,7 @@ impl CasObjectStore for Store {
         }
         Ok(())
     }
-    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+    fn list_prefix(&self, prefix: &str) -> goose_iceberg_catalog::Result<Vec<String>> {
         Ok(self
             .files
             .lock()
@@ -205,7 +220,7 @@ impl Fixture {
             &snap.manifest_list,
             &encode_list(&snap, &self.list, [2; 16])?,
         )?;
-        t.with_snapshot(&snap)
+        Ok(t.with_snapshot(&snap)?)
     }
 
     fn commit(&mut self, next: &TableMetadata) -> Result<()> {
@@ -224,7 +239,7 @@ fn expire_first(t: &TableMetadata) -> Result<TableMetadata> {
     for key in ["snapshots", "snapshot-log"] {
         json[key].as_array_mut().unwrap().remove(0);
     }
-    TableMetadata::validate(json)
+    Ok(TableMetadata::validate(json)?)
 }
 
 #[test]
@@ -850,7 +865,7 @@ fn incremental_validation_blocks_backdated_writer_bypass_and_preserves_revert_pa
         list.push(m);
         allocate_list(t, &mut snap, list)?;
         io.put(&snap.manifest_list, &encode_list(&snap, list, [2; 16])?)?;
-        t.with_snapshot(&snap)
+        Ok(t.with_snapshot(&snap)?)
     };
 
     // s1 (seq=1, schema=0)
@@ -1160,7 +1175,7 @@ fn multibranch_v2_to_v3_revert_and_seeded_fast_slow_differential_parity() -> Res
     cat_fast.create_table(&id, &v2_base)?;
     let mut head = cat_fast.load_table(&id)?;
 
-    let put_both = |path: &str, bytes: &[u8]| -> Result<()> { io_fast.put(path, bytes) };
+    let put_both = |path: &str, bytes: &[u8]| -> Result<()> { Ok(io_fast.put(path, bytes)?) };
 
     let commit_and_assert_parity =
         |head: &mut LoadedTable, next: &TableMetadata, expect_ok: Option<bool>| -> Result<bool> {
@@ -1202,7 +1217,7 @@ fn multibranch_v2_to_v3_revert_and_seeded_fast_slow_differential_parity() -> Res
     let with_branch =
         |base: &TableMetadata, snap: &Snapshot, branch: &str| -> Result<TableMetadata> {
             if branch == "main" {
-                return base.with_snapshot(snap);
+                return Ok(base.with_snapshot(snap)?);
             }
             let mut j = base.json().clone();
             if let Some(parent_id) = snap.parent_snapshot_id {
@@ -1216,7 +1231,7 @@ fn multibranch_v2_to_v3_revert_and_seeded_fast_slow_differential_parity() -> Res
                 out["refs"]["main"]["snapshot-id"] = json!(main_id);
             }
             out["refs"][branch] = json!({"snapshot-id": snap.snapshot_id, "type": "branch"});
-            TableMetadata::validate(out)
+            Ok(TableMetadata::validate(out)?)
         };
 
     // s1 (v2, main): adds F1 (first_row = None).

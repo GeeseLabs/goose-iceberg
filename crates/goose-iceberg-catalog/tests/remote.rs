@@ -25,7 +25,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::Result;
-use anyhow::ensure;
 use goose_iceberg_catalog::Catalog;
 use goose_iceberg_catalog::CommitOutcome;
 use goose_iceberg_catalog::CommitRequirement;
@@ -42,31 +41,34 @@ const ROOT: &str = "s3://bucket/warehouse";
 #[derive(Default)]
 struct Store(Mutex<BTreeMap<String, Vec<u8>>>);
 impl ObjectIO for Store {
-    fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        ensure!(
-            self.0
-                .lock()
-                .unwrap()
-                .entry(path.into())
-                .or_insert_with(|| bytes.to_vec())
-                == bytes,
-            "collision"
-        );
+    fn put(&self, path: &str, bytes: &[u8]) -> goose_iceberg_catalog::Result<()> {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .entry(path.into())
+            .or_insert_with(|| bytes.to_vec())
+            != bytes
+        {
+            return Err(goose_iceberg_catalog::CatalogStoreError::conflict(
+                "collision",
+            ));
+        }
         Ok(())
     }
-    fn get(&self, path: &str) -> Result<Vec<u8>> {
+    fn get(&self, path: &str) -> goose_iceberg_catalog::Result<Vec<u8>> {
         Ok(self.0.lock().unwrap()[path].clone())
     }
 }
 
 fn table(ty: &str) -> Result<TableMetadata> {
-    TableMetadata::new(
+    Ok(TableMetadata::new(
         2,
         "0f7969e7-8c70-4376-8ec2-ab04945b093e",
         ROOT,
         5,
         &[Field::new(1, "key", ty, true)],
-    )
+    )?)
 }
 
 struct Request {
@@ -266,7 +268,7 @@ fn rest_transactions() -> Result<()> {
         calls += 1;
         let mut meta = old.unwrap().json().clone();
         meta["properties"]["owner"] = json!("alice");
-        TableMetadata::validate(meta)?.with_snapshot(&snapshot)
+        Ok(TableMetadata::validate(meta)?.with_snapshot(&snapshot)?)
     })?;
     assert_eq!(published, CommitOutcome::Published("v2".into()));
     assert_eq!(calls, 2);
