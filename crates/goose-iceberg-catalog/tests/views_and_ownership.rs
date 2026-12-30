@@ -189,7 +189,7 @@ mod local_tests {
         prior: &TableMetadata,
         snapshot_id: i64,
         operation: &str,
-    ) -> Result<TableMetadata> {
+    ) -> goose_iceberg_catalog::Result<TableMetadata> {
         let seq = prior.json()["last-sequence-number"].as_u64().unwrap() + 1;
         let base = format!("{}/metadata/snap-{snapshot_id}", io.location());
         let mut snap = Snapshot {
@@ -227,7 +227,7 @@ mod local_tests {
             &snap.manifest_list,
             &manifest::encode_list(&snap, &list, [4; 16])?,
         )?;
-        prior.with_snapshot(&snap)
+        Ok(prior.with_snapshot(&snap)?)
     }
 
     #[test]

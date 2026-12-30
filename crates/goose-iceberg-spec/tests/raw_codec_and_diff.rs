@@ -43,14 +43,7 @@ use goose_iceberg_spec::manifest::raw::encode_manifest_list as encode_manifest_l
 use serde_json::json;
 
 fn field(id: i32, name: &str, ty: &str) -> Field {
-    Field {
-        id,
-        name: name.to_owned(),
-        required: true,
-        ty: ty.into(),
-        initial_default: serde_json::Value::Null,
-        write_default: serde_json::Value::Null,
-    }
+    Field::new(id, name, ty, true)
 }
 
 #[test]

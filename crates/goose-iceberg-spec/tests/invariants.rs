@@ -26,13 +26,13 @@ use serde_json::Value;
 use serde_json::json;
 
 fn table(version: u8) -> Result<TableMetadata> {
-    TableMetadata::new(
+    Ok(TableMetadata::new(
         version,
         "75571def-3975-4f2e-aa05-6c6c2c553372",
         "s3://bucket/warehouse",
         1,
         &[Field::new(1, "value", "long", true)],
-    )
+    )?)
 }
 fn snap(id: i64) -> Snapshot {
     Snapshot {
@@ -426,12 +426,12 @@ fn independent_inheritance_and_deleted_counters() -> Result<()> {
         let read = |a: &ExternalAvro, mut list: [ManifestFile; 1]| -> Result<Vec<Entry>> {
             let bytes = a.write(Codec::Deflate(Default::default()))?;
             list[0].manifest_length = bytes.len() as u64;
-            decode(
+            Ok(decode(
                 &t,
                 &s,
                 &encode_list(&s, &list, [4; 16])?,
                 &[("a".into(), bytes)].into(),
-            )
+            )?)
         };
         let result = read(&a, list.clone())?;
         assert_eq!(result.len(), 2);
@@ -654,7 +654,7 @@ fn partition_table(ty: &str, transform: &str) -> Result<TableMetadata> {
     meta["partition-specs"][0]["fields"] =
         json!([{"name":"x","source-id":1,"field-id":1000,"transform":transform}]);
     meta["last-partition-id"] = json!(1000);
-    TableMetadata::validate(meta)
+    Ok(TableMetadata::validate(meta)?)
 }
 
 fn promote(t: &TableMetadata, ty: &str) -> Result<TableMetadata> {
@@ -664,7 +664,7 @@ fn promote(t: &TableMetadata, ty: &str) -> Result<TableMetadata> {
     schema["fields"][0]["type"] = json!(ty);
     meta["schemas"].as_array_mut().unwrap().push(schema);
     meta["current-schema-id"] = json!(1);
-    TableMetadata::validate(meta)
+    Ok(TableMetadata::validate(meta)?)
 }
 
 fn partition_round_trip(

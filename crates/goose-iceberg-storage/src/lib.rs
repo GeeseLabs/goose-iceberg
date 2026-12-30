@@ -26,9 +26,11 @@ use anyhow::bail;
 use anyhow::ensure;
 use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::Catalog;
+use goose_iceberg_catalog::CatalogStoreError;
 use goose_iceberg_catalog::ConditionalWrite;
 use goose_iceberg_catalog::LocalCatalog;
 use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::Result as CatalogResult;
 use goose_iceberg_catalog::VersionedObject;
 use goose_iceberg_spec::location::file_uri;
 use goose_iceberg_spec::location::object_key;
@@ -278,22 +280,57 @@ impl OpendalObjectIO {
     }
 }
 
+fn to_catalog_err(err: anyhow::Error) -> CatalogStoreError {
+    if let Some(cat) = err.downcast_ref::<CatalogStoreError>() {
+        return cat.clone();
+    }
+    if let Some(od) = err.downcast_ref::<opendal::Error>() {
+        return match od.kind() {
+            ErrorKind::NotFound => CatalogStoreError::not_found(format!("{err:#}")),
+            ErrorKind::PermissionDenied => CatalogStoreError::access_denied(format!("{err:#}")),
+            ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists | ErrorKind::Conflict => {
+                CatalogStoreError::conflict(format!("{err:#}"))
+            }
+            ErrorKind::RateLimited => CatalogStoreError::quota_exceeded(format!("{err:#}")),
+            ErrorKind::Unsupported | ErrorKind::ConfigInvalid => {
+                CatalogStoreError::invalid_input(format!("{err:#}"))
+            }
+            _ => CatalogStoreError::transport(format!("{err:#}")),
+        };
+    }
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+        return match io_err.kind() {
+            std::io::ErrorKind::NotFound => CatalogStoreError::not_found(format!("{err:#}")),
+            std::io::ErrorKind::PermissionDenied => {
+                CatalogStoreError::access_denied(format!("{err:#}"))
+            }
+            std::io::ErrorKind::AlreadyExists => CatalogStoreError::conflict(format!("{err:#}")),
+            _ => CatalogStoreError::internal(format!("{err:#}")),
+        };
+    }
+    CatalogStoreError::internal(format!("{err:#}"))
+}
+
 // Operator methods normalize keys. Use the underlying service for every
 // operation, including the verification read after a conditional write.
 impl ObjectIO for OpendalObjectIO {
-    fn validate_object_path(&self, path: &str) -> Result<()> {
-        self.key(path).map(drop)
+    fn validate_object_path(&self, path: &str) -> CatalogResult<()> {
+        self.key(path).map(drop).map_err(to_catalog_err)
     }
 
-    fn get(&self, path: &str) -> Result<Vec<u8>> {
-        let key = self.key(path)?;
+    fn get(&self, path: &str) -> CatalogResult<Vec<u8>> {
+        let key = self.key(path).map_err(to_catalog_err)?;
         self.wait_owned(read_key(self.op.clone(), key))
+            .map_err(to_catalog_err)
     }
 
-    fn get_many(&self, paths: &[&str]) -> Result<Vec<Vec<u8>>> {
+    fn get_many(&self, paths: &[&str]) -> CatalogResult<Vec<Vec<u8>>> {
         let mut groups = BTreeMap::<String, Vec<usize>>::new();
         for (index, path) in paths.iter().enumerate() {
-            groups.entry(self.key(path)?).or_default().push(index);
+            groups
+                .entry(self.key(path).map_err(to_catalog_err)?)
+                .or_default()
+                .push(index);
         }
         let op = self.op.clone();
         let mut results = vec![Vec::new(); paths.len()];
@@ -322,11 +359,14 @@ impl ObjectIO for OpendalObjectIO {
                 }
                 results[indices[0]] = bytes;
             }
-            Ok(results)
+            anyhow::Ok(results)
         })
+        .map_err(to_catalog_err)
     }
-    fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.put_if_absent(path, bytes).map(drop)
+    fn put(&self, path: &str, bytes: &[u8]) -> CatalogResult<()> {
+        self.put_if_absent(path, bytes)
+            .map(drop)
+            .map_err(to_catalog_err)
     }
 }
 
@@ -397,7 +437,7 @@ impl StorageOps for OpendalObjectIO {
     fn put_if_absent(&self, path: &str, bytes: &[u8]) -> Result<bool> {
         let key = self.key(path)?;
         if let Some(local) = &self.local {
-            return local.put_if_absent(path, bytes);
+            return Ok(local.put_if_absent(path, bytes)?);
         }
         let cap = self.op.info().capability();
         ensure!(
@@ -450,89 +490,97 @@ impl StorageOps for OpendalObjectIO {
 
 impl CasObjectStore for OpendalObjectIO {
     fn exists(&self, path: &str) -> Result<bool, goose_iceberg_catalog::S3CasError> {
-        let rel = self.key(path)?;
+        let rel = self.key(path).map_err(to_catalog_err)?;
         // Use raw stat for opaque keys that Operator::exists would normalize.
         if rel.trim() != rel || rel.contains("//") {
-            return StorageOps::exists(self, path).map_err(Into::into);
+            return StorageOps::exists(self, path)
+                .map_err(to_catalog_err)
+                .map_err(Into::into);
         }
         let op = self.op.clone();
         Ok(self
             .wait_owned(async move { op.exists(&rel).await })
-            .map_err(anyhow::Error::from)?)
+            .map_err(|e| to_catalog_err(anyhow::Error::from(e)))?)
     }
 
-    fn get_with_etag(&self, path: &str) -> Result<Option<VersionedObject>> {
-        let key = self.key(path)?;
-        ensure!(
-            self.local.is_none(),
-            "conditional ETag reads require an object store backend"
-        );
-        let op = self.op.clone();
-        self.wait_owned(async move {
-            let reader = op.service().read(op.context(), &key, Default::default())?;
-            match reader.open(Default::default()).await {
-                Ok((rp, mut stream)) => {
-                    let etag = rp
-                        .metadata()
-                        .and_then(|m| m.etag())
-                        .context("object store response missing ETag")?
-                        .to_owned();
-                    ensure!(
-                        !etag.is_empty(),
-                        "object store response returned empty ETag"
-                    );
-                    let bytes = stream.read_all().await?.to_vec();
-                    Ok(Some(VersionedObject { etag, bytes }))
+    fn get_with_etag(&self, path: &str) -> CatalogResult<Option<VersionedObject>> {
+        (|| -> Result<Option<VersionedObject>> {
+            let key = self.key(path)?;
+            ensure!(
+                self.local.is_none(),
+                "conditional ETag reads require an object store backend"
+            );
+            let op = self.op.clone();
+            self.wait_owned(async move {
+                let reader = op.service().read(op.context(), &key, Default::default())?;
+                match reader.open(Default::default()).await {
+                    Ok((rp, mut stream)) => {
+                        let etag = rp
+                            .metadata()
+                            .and_then(|m| m.etag())
+                            .context("object store response missing ETag")?
+                            .to_owned();
+                        ensure!(
+                            !etag.is_empty(),
+                            "object store response returned empty ETag"
+                        );
+                        let bytes = stream.read_all().await?.to_vec();
+                        Ok(Some(VersionedObject { etag, bytes }))
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e.into()),
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            }
-        })
+            })
+        })()
+        .map_err(to_catalog_err)
     }
 
-    fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> Result<ConditionalWrite> {
-        let key = self.key(path)?;
-        ensure!(
-            self.local.is_none(),
-            "conditional ETag writes require an object store backend"
-        );
-        let cap = self.op.info().capability();
-        ensure!(
-            cap.write_with_if_not_exists,
-            "conditional If-None-Match writes unavailable"
-        );
-        let opts = options::WriteOptions {
-            if_not_exists: true,
-            ..Default::default()
-        };
-        let (args, _) = OpWrite::from_options(&cap, opts)?;
-        let body = opendal::Buffer::from(bytes.to_vec());
-        let op = self.op.clone();
-        self.wait_owned(async move {
-            let mut writer = op.service().write(op.context(), &key, args)?;
-            writer.write(body).await?;
-            match writer.close().await {
-                Ok(meta) => {
-                    let etag = meta
-                        .etag()
-                        .context("conditional write response missing ETag")?
-                        .to_owned();
-                    ensure!(!etag.is_empty(), "conditional write returned empty ETag");
-                    Ok(ConditionalWrite::Written { etag })
+    fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> CatalogResult<ConditionalWrite> {
+        (|| -> Result<ConditionalWrite> {
+            let key = self.key(path)?;
+            ensure!(
+                self.local.is_none(),
+                "conditional ETag writes require an object store backend"
+            );
+            let cap = self.op.info().capability();
+            ensure!(
+                cap.write_with_if_not_exists,
+                "conditional If-None-Match writes unavailable"
+            );
+            let opts = options::WriteOptions {
+                if_not_exists: true,
+                ..Default::default()
+            };
+            let (args, _) = OpWrite::from_options(&cap, opts)?;
+            let body = opendal::Buffer::from(bytes.to_vec());
+            let op = self.op.clone();
+            self.wait_owned(async move {
+                let mut writer = op.service().write(op.context(), &key, args)?;
+                writer.write(body).await?;
+                match writer.close().await {
+                    Ok(meta) => {
+                        let etag = meta
+                            .etag()
+                            .context("conditional write response missing ETag")?
+                            .to_owned();
+                        ensure!(!etag.is_empty(), "conditional write returned empty ETag");
+                        Ok(ConditionalWrite::Written { etag })
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConditionNotMatch
+                                | ErrorKind::AlreadyExists
+                                | ErrorKind::Conflict
+                        ) =>
+                    {
+                        Ok(ConditionalWrite::PreconditionFailed)
+                    }
+                    Err(e) => Err(e.into()),
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::ConditionNotMatch
-                            | ErrorKind::AlreadyExists
-                            | ErrorKind::Conflict
-                    ) =>
-                {
-                    Ok(ConditionalWrite::PreconditionFailed)
-                }
-                Err(e) => Err(e.into()),
-            }
-        })
+            })
+        })()
+        .map_err(to_catalog_err)
     }
 
     fn put_if_match(
@@ -540,52 +588,57 @@ impl CasObjectStore for OpendalObjectIO {
         path: &str,
         expected_etag: &str,
         bytes: &[u8],
-    ) -> Result<ConditionalWrite> {
-        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
-        let key = self.key(path)?;
-        ensure!(
-            self.local.is_none(),
-            "conditional ETag writes require an object store backend"
-        );
-        let cap = self.op.info().capability();
-        ensure!(
-            cap.write_with_if_match,
-            "conditional If-Match writes unavailable"
-        );
-        let opts = options::WriteOptions {
-            if_match: Some(expected_etag.to_owned()),
-            ..Default::default()
-        };
-        let (args, _) = OpWrite::from_options(&cap, opts)?;
-        let body = opendal::Buffer::from(bytes.to_vec());
-        let op = self.op.clone();
-        self.wait_owned(async move {
-            let mut writer = op.service().write(op.context(), &key, args)?;
-            writer.write(body).await?;
-            match writer.close().await {
-                Ok(meta) => {
-                    let etag = meta
-                        .etag()
-                        .context("conditional write response missing ETag")?
-                        .to_owned();
-                    ensure!(!etag.is_empty(), "conditional write returned empty ETag");
-                    Ok(ConditionalWrite::Written { etag })
+    ) -> CatalogResult<ConditionalWrite> {
+        (|| -> Result<ConditionalWrite> {
+            ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+            let key = self.key(path)?;
+            ensure!(
+                self.local.is_none(),
+                "conditional ETag writes require an object store backend"
+            );
+            let cap = self.op.info().capability();
+            ensure!(
+                cap.write_with_if_match,
+                "conditional If-Match writes unavailable"
+            );
+            let opts = options::WriteOptions {
+                if_match: Some(expected_etag.to_owned()),
+                ..Default::default()
+            };
+            let (args, _) = OpWrite::from_options(&cap, opts)?;
+            let body = opendal::Buffer::from(bytes.to_vec());
+            let op = self.op.clone();
+            self.wait_owned(async move {
+                let mut writer = op.service().write(op.context(), &key, args)?;
+                writer.write(body).await?;
+                match writer.close().await {
+                    Ok(meta) => {
+                        let etag = meta
+                            .etag()
+                            .context("conditional write response missing ETag")?
+                            .to_owned();
+                        ensure!(!etag.is_empty(), "conditional write returned empty ETag");
+                        Ok(ConditionalWrite::Written { etag })
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConditionNotMatch
+                                | ErrorKind::Conflict
+                                | ErrorKind::NotFound
+                        ) =>
+                    {
+                        Ok(ConditionalWrite::PreconditionFailed)
+                    }
+                    Err(e) => Err(e.into()),
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::ConditionNotMatch | ErrorKind::Conflict | ErrorKind::NotFound
-                    ) =>
-                {
-                    Ok(ConditionalWrite::PreconditionFailed)
-                }
-                Err(e) => Err(e.into()),
-            }
-        })
+            })
+        })()
+        .map_err(to_catalog_err)
     }
 
-    fn delete(&self, path: &str) -> Result<()> {
-        StorageOps::delete(self, path)
+    fn delete(&self, path: &str) -> CatalogResult<()> {
+        StorageOps::delete(self, path).map_err(to_catalog_err)
     }
 
     fn delete_many(&self, keys: &[String]) -> Result<(), goose_iceberg_catalog::S3CasError> {
@@ -596,6 +649,7 @@ impl CasObjectStore for OpendalObjectIO {
         for path in keys {
             let key = self
                 .key(path)
+                .map_err(to_catalog_err)
                 .map_err(goose_iceberg_catalog::S3CasError::from)?;
             if self.local.is_some()
                 && (key.eq_ignore_ascii_case("metadata/.commit.lock")
@@ -614,7 +668,7 @@ impl CasObjectStore for OpendalObjectIO {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => {
                         return Err(goose_iceberg_catalog::S3CasError::from(
-                            anyhow::Error::from(e),
+                            CatalogStoreError::from(e),
                         ));
                     }
                 }
@@ -663,56 +717,60 @@ impl CasObjectStore for OpendalObjectIO {
             }
             anyhow::Ok(())
         })
+        .map_err(to_catalog_err)
         .map_err(goose_iceberg_catalog::S3CasError::from)
     }
 
-    fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite> {
-        ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
-        let key = self.key(path)?;
-        ensure!(
-            self.local.is_none(),
-            "conditional ETag deletes require an object store backend"
-        );
-        let cap = self.op.info().capability();
-        ensure!(
-            cap.delete_with_if_match,
-            "object store backend does not support atomic conditional delete (If-Match)"
-        );
-        let opts = options::DeleteOptions {
-            if_match: Some(expected_etag.to_owned()),
-            ..Default::default()
-        };
-        let args = OpDelete::from_options(&cap, opts)?;
-        let op = self.op.clone();
-        let etag = expected_etag.to_owned();
-        self.wait_owned(async move {
-            let mut d = op.service().delete(op.context())?;
-            let result = match d.delete(&key, args).await {
-                Ok(()) => d.close().await,
-                Err(err) => Err(err),
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> CatalogResult<ConditionalWrite> {
+        (|| -> Result<ConditionalWrite> {
+            ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+            let key = self.key(path)?;
+            ensure!(
+                self.local.is_none(),
+                "conditional ETag deletes require an object store backend"
+            );
+            let cap = self.op.info().capability();
+            ensure!(
+                cap.delete_with_if_match,
+                "object store backend does not support atomic conditional delete (If-Match)"
+            );
+            let opts = options::DeleteOptions {
+                if_match: Some(expected_etag.to_owned()),
+                ..Default::default()
             };
-            match result {
-                Ok(()) => Ok(ConditionalWrite::Written { etag }),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::ConditionNotMatch | ErrorKind::Conflict | ErrorKind::NotFound
-                    ) =>
-                {
-                    Ok(ConditionalWrite::PreconditionFailed)
+            let args = OpDelete::from_options(&cap, opts)?;
+            let op = self.op.clone();
+            let etag = expected_etag.to_owned();
+            self.wait_owned(async move {
+                let mut d = op.service().delete(op.context())?;
+                let result = match d.delete(&key, args).await {
+                    Ok(()) => d.close().await,
+                    Err(err) => Err(err),
+                };
+                match result {
+                    Ok(()) => Ok(ConditionalWrite::Written { etag }),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConditionNotMatch | ErrorKind::Conflict | ErrorKind::NotFound
+                        ) =>
+                    {
+                        Ok(ConditionalWrite::PreconditionFailed)
+                    }
+                    Err(e) if e.kind() == ErrorKind::Unsupported => {
+                        bail!(
+                            "object store backend does not support atomic conditional delete (If-Match): {e}"
+                        )
+                    }
+                    Err(e) => Err(anyhow::Error::from(e)),
                 }
-                Err(e) if e.kind() == ErrorKind::Unsupported => {
-                    bail!(
-                        "object store backend does not support atomic conditional delete (If-Match): {e}"
-                    )
-                }
-                Err(e) => Err(anyhow::Error::from(e)),
-            }
-        })
+            })
+        })()
+        .map_err(to_catalog_err)
     }
 
-    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
-        StorageOps::list_prefix(self, prefix)
+    fn list_prefix(&self, prefix: &str) -> CatalogResult<Vec<String>> {
+        StorageOps::list_prefix(self, prefix).map_err(to_catalog_err)
     }
 }
 

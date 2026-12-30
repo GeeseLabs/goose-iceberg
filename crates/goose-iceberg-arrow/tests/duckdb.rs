@@ -179,7 +179,7 @@ impl Fixture {
             &snap.manifest_list,
             &manifest::encode_list(&snap, &list, [22; 16])?,
         )?;
-        self.table.with_snapshot(&snap)
+        Ok(self.table.with_snapshot(&snap)?)
     }
     fn publish(&mut self, op: &str, removed: &[Entry]) -> Result<()> {
         let id = self.next();
@@ -620,6 +620,7 @@ fn required_score_rejected_with_missing_and_null_parquet_values() -> Result<()> 
     meta["schemas"].as_array_mut().unwrap().push(schema);
     meta["current-schema-id"] = json!(2);
     let result = TableMetadata::validate(meta)
+        .map_err(goose_iceberg_catalog::CatalogStoreError::from)
         .and_then(|t| commit(&f.io, CommitRequirement::Version("2"), &t));
     assert!(result.unwrap_err().to_string().contains("optional"));
     assert_eq!(f.io.load()?.unwrap().0, "2");
@@ -667,7 +668,7 @@ fn expire_ancestors(t: &TableMetadata) -> Result<TableMetadata> {
             .unwrap()
             .retain(|s| s["snapshot-id"] == t.current().unwrap().snapshot_id);
     }
-    TableMetadata::validate(meta)
+    Ok(TableMetadata::validate(meta)?)
 }
 
 #[test]
@@ -975,6 +976,7 @@ fn check_pruned_field(old: Field, physical: Option<i64>, expected_error: &str) -
             bad["current-schema-id"] = json!(3);
         }
         let err = TableMetadata::validate(bad)
+            .map_err(goose_iceberg_catalog::CatalogStoreError::from)
             .and_then(|t| commit(&f.io, CommitRequirement::Version("4"), &t))
             .unwrap_err();
         assert!(err.to_string().contains("deleted field"), "{err}");

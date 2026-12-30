@@ -22,10 +22,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
-use anyhow::ensure;
 use apache_avro::Schema;
 use apache_avro::schema::ResolvedSchema;
 use apache_avro::types::Value as Datum;
@@ -39,6 +35,12 @@ use super::field;
 use super::opt;
 use super::record;
 use super::stats;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::SpecError;
+use crate::error::SpecErrorKind;
+use crate::error::bail;
+use crate::error::ensure;
 
 const RAW_SYNC_MARKER: [u8; 16] = *b"GOOSEICEBERGRAW!";
 
@@ -925,4 +927,74 @@ fn get_bytes_map(map: &Fields<'_>, key: &str) -> BTreeMap<i32, Vec<u8>> {
         }
     }
     out
+}
+
+/// Resolve inherited Iceberg v3 `first_row_id` assignments across raw manifest entries in manifest
+/// order before filtering out `DELETED` or pruned entries.
+pub fn resolve_raw_entry_row_ids(
+    entries: &mut [RawManifestEntry],
+    manifest_content: i32,
+    mut cursor: Option<i64>,
+) -> Result<()> {
+    ensure!(
+        cursor.is_none_or(|id| id >= 0),
+        SpecErrorKind::InvalidManifest,
+        "Negative manifest first row ID"
+    );
+    for entry in entries {
+        ensure!(
+            entry.first_row_id.is_none_or(|id| id >= 0),
+            SpecErrorKind::InvalidManifest,
+            "Negative file first row ID"
+        );
+        ensure!(
+            entry.data_file.record_count >= 0 && matches!(entry.status, 0..=2),
+            SpecErrorKind::InvalidManifest,
+            "Invalid manifest entry status or row count"
+        );
+        if manifest_content == 0 && entry.data_file.content == 0 {
+            if entry.first_row_id.is_none()
+                && let Some(start) = cursor
+            {
+                entry.first_row_id = Some(start);
+                cursor = Some(
+                    start
+                        .checked_add(entry.data_file.record_count)
+                        .ok_or_else(|| SpecError::manifest("Iceberg row ID overflow"))?,
+                );
+            }
+        } else {
+            entry.first_row_id = None;
+        }
+    }
+    Ok(())
+}
+
+/// Validate a decoded manifest's entry count against the file counters recorded in its
+/// [`RawManifestListEntry`].
+///
+/// Missing optional v1 counters (`None` or `-1` sentinel) skip the count comparison; negative
+/// counters `< -1` fail closed.
+pub fn check_manifest_entry_counts(
+    manifest: &RawManifestListEntry,
+    actual_entries: usize,
+) -> Result<()> {
+    let added = manifest.added_files_count.unwrap_or(-1);
+    let existing = manifest.existing_files_count.unwrap_or(-1);
+    let deleted = manifest.deleted_files_count.unwrap_or(-1);
+    ensure!(
+        added >= -1 && existing >= -1 && deleted >= -1,
+        SpecErrorKind::InvalidManifest,
+        "Invalid negative file counts ({added}, {existing}, {deleted})"
+    );
+    if added == -1 || existing == -1 || deleted == -1 {
+        return Ok(());
+    }
+    let expected = (added as u64) + (existing as u64) + (deleted as u64);
+    ensure!(
+        (actual_entries as u64) >= expected,
+        SpecErrorKind::InvalidManifest,
+        "Manifest has {actual_entries} entries, but manifest list records {expected}"
+    );
+    Ok(())
 }

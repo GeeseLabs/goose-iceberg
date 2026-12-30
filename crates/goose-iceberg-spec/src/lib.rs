@@ -28,19 +28,25 @@
 //! let parsed = TableMetadata::parse(&table.to_bytes()?)?;
 //! assert_eq!(parsed.next_row_id(), Some(0));
 //! assert_eq!(parsed.historical_field(1)?.name, "item");
-//! # Ok::<(), anyhow::Error>(())
+//! # Ok::<(), goose_iceberg_spec::SpecError>(())
 //! ```
 pub mod deletes;
 pub mod diff;
+pub mod discovery;
+pub mod error;
 pub mod location;
 pub mod manifest;
 mod metadata;
 pub mod puffin;
 mod schema;
 pub mod summary;
+mod table_types;
 pub mod transform;
 pub mod view;
 
+pub use error::Result;
+pub use error::SpecError;
+pub use error::SpecErrorKind;
 pub use manifest::Entry;
 pub use metadata::*;
 pub use schema::*;
@@ -50,6 +56,7 @@ pub use summary::IDEMPOTENCY_KEY as SUMMARY_IDEMPOTENCY_KEY;
 pub use summary::PUFFIN_DV_FILES as SUMMARY_PUFFIN_DV_FILES;
 pub use summary::SMALL_DATA_FILES as SUMMARY_SMALL_DATA_FILES;
 pub use summary::UNCLUSTERED_BYTES as SUMMARY_UNCLUSTERED_BYTES;
+pub use table_types::*;
 pub use view::*;
 pub const ROW_ID: i32 = 2147483540;
 pub const UPDATED_ID: i32 = 2147483539;

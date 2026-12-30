@@ -15,12 +15,6 @@
 //! Common transport for synchronous catalog adapters. Never replay a mutation.
 use std::time::Duration;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
-use anyhow::ensure;
-use percent_encoding::NON_ALPHANUMERIC;
-use percent_encoding::utf8_percent_encode;
 use reqwest::StatusCode;
 use reqwest::Url;
 use reqwest::blocking::Client;
@@ -30,18 +24,19 @@ use serde_json::Value;
 
 use crate::Conflict;
 use crate::DurabilityUncertain;
+use crate::error::CatalogStoreError;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::ensure;
+use crate::rest_protocol::classify_rest_http_status;
+use crate::rest_protocol::encode_uri_segment;
 
 pub fn encode(s: &str) -> String {
-    const ESCAPE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'.')
-        .remove(b'_')
-        .remove(b'~');
-    utf8_percent_encode(s, ESCAPE).to_string()
+    encode_uri_segment(s)
 }
 
 pub fn client(endpoint: &str) -> Result<Client> {
-    let url = Url::parse(endpoint)?;
+    let url = Url::parse(endpoint).map_err(|e| CatalogStoreError::invalid_input(e.to_string()))?;
     ensure!(
         url.host().is_some()
             && url.query().is_none()
@@ -82,10 +77,15 @@ pub fn send(client: &Client, request: Request, publication: bool) -> Result<Resp
         && (status.is_server_error()
             || matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::ACCEPTED))
     {
-        return Err(anyhow::anyhow!("catalog returned {status}")).context(DurabilityUncertain);
+        return Err(
+            CatalogStoreError::transport(format!("catalog returned {status}")).into_uncertain(),
+        );
     }
     if !status.is_success() && (publication || status != StatusCode::NOT_FOUND) {
-        bail!("catalog rejected request: {status}");
+        return Err(CatalogStoreError::new(
+            classify_rest_http_status(status.as_u16()),
+            format!("catalog rejected request: {status}"),
+        ));
     }
     Ok(response)
 }
@@ -109,19 +109,26 @@ pub fn send_view(client: &Client, request: Request, publication: bool) -> Result
         && (status.is_server_error()
             || matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::ACCEPTED))
     {
-        return Err(anyhow::anyhow!("catalog returned {status}")).context(DurabilityUncertain);
+        return Err(
+            CatalogStoreError::transport(format!("catalog returned {status}")).into_uncertain(),
+        );
     }
     if !status.is_success() {
-        bail!("catalog rejected request: {status}");
+        return Err(CatalogStoreError::new(
+            classify_rest_http_status(status.as_u16()),
+            format!("catalog rejected request: {status}"),
+        ));
     }
     Ok(response)
 }
 
 pub fn json(response: Response) -> Result<Value> {
-    ensure!(
-        response.status().is_success(),
-        "catalog returned {}",
-        response.status()
-    );
+    let status = response.status();
+    if !status.is_success() {
+        return Err(CatalogStoreError::new(
+            classify_rest_http_status(status.as_u16()),
+            format!("catalog returned {status}"),
+        ));
+    }
     Ok(serde_json::from_slice(&response.bytes()?)?)
 }

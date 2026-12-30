@@ -34,7 +34,7 @@ macro_rules! check_view_fence {
             vec!["analytics".into()],
             2000,
         );
-        let denied = |err: anyhow::Error| {
+        let denied = |err: goose_iceberg_catalog::CatalogStoreError| {
             assert!(
                 matches!(err.downcast_ref::<CatalogError>(),Some(CatalogError::OwnershipConflict{managed_by,..}) if managed_by == "pipeline")
             )

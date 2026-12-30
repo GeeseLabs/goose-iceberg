@@ -17,15 +17,16 @@
 //! writers before deleting anything. A grace interval alone is not a lease.
 use std::collections::BTreeSet;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::ensure;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::location::object_key;
 use goose_iceberg_spec::manifest::ManifestCache;
 
 use crate::Lists;
 use crate::ObjectIO;
+use crate::error::CatalogStoreError;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::ensure;
 use crate::fetch;
 
 #[derive(Clone, Copy, Debug)]
@@ -198,7 +199,7 @@ impl RetentionPolicy {
                 let (key, bytes) = objects
                     .get_key_value(&io.object_key(path)?)
                     .context("missing manifest")?;
-                Ok((key, bytes))
+                Ok::<_, CatalogStoreError>((key, bytes))
             })?;
             let keep = retained.contains(&s.snapshot_id);
             if keep {

@@ -25,7 +25,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
-use anyhow::bail;
 use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::Catalog;
 use goose_iceberg_catalog::CatalogError;
@@ -123,29 +122,35 @@ impl InMemoryCasStore {
 }
 
 impl ObjectIO for InMemoryCasStore {
-    fn validate_object_path(&self, path: &str) -> Result<()> {
+    fn validate_object_path(&self, path: &str) -> goose_iceberg_catalog::Result<()> {
         if !path.starts_with("s3://lake/") || path.contains("..") {
-            bail!("invalid object path: {path}");
+            return Err(goose_iceberg_catalog::CatalogStoreError::invalid_input(
+                format!("invalid object path: {path}"),
+            ));
         }
         Ok(())
     }
 
-    fn get(&self, path: &str) -> Result<Vec<u8>> {
+    fn get(&self, path: &str) -> goose_iceberg_catalog::Result<Vec<u8>> {
         let guard = self.state.lock().unwrap();
         match guard.objects.get(path) {
             Some((_, bytes)) => Ok(bytes.clone()),
-            None => bail!("not found: {path}"),
+            None => Err(goose_iceberg_catalog::CatalogStoreError::not_found(
+                format!("not found: {path}"),
+            )),
         }
     }
 
-    fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
+    fn put(&self, path: &str, bytes: &[u8]) -> goose_iceberg_catalog::Result<()> {
         self.validate_object_path(path)?;
         let mut guard = self.state.lock().unwrap();
         if let Some((_, existing)) = guard.objects.get(path) {
             if existing.as_slice() == bytes {
                 return Ok(());
             }
-            bail!("immutable object already exists: {path}");
+            return Err(goose_iceberg_catalog::CatalogStoreError::conflict(format!(
+                "immutable object already exists: {path}"
+            )));
         }
         guard.next_etag += 1;
         let etag = format!("\"etag-{}\"", guard.next_etag);
@@ -157,7 +162,7 @@ impl ObjectIO for InMemoryCasStore {
 }
 
 impl CasObjectStore for InMemoryCasStore {
-    fn get_with_etag(&self, path: &str) -> Result<Option<VersionedObject>> {
+    fn get_with_etag(&self, path: &str) -> goose_iceberg_catalog::Result<Option<VersionedObject>> {
         self.validate_object_path(path)?;
         let guard = self.state.lock().unwrap();
         Ok(guard
@@ -169,7 +174,11 @@ impl CasObjectStore for InMemoryCasStore {
             }))
     }
 
-    fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> Result<ConditionalWrite> {
+    fn put_if_not_exists(
+        &self,
+        path: &str,
+        bytes: &[u8],
+    ) -> goose_iceberg_catalog::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
         let mut hook = None;
         let result = {
@@ -187,7 +196,9 @@ impl CasObjectStore for InMemoryCasStore {
                 && path.ends_with(suffix)
             {
                 guard.fail_next_put_if_not_exists_after_write = None;
-                bail!("simulated transport reset after server write");
+                return Err(goose_iceberg_catalog::CatalogStoreError::transport(
+                    "simulated transport reset after server write",
+                ));
             }
             if let Some((suffix, _)) = guard.after_put_if_not_exists.as_ref()
                 && path.ends_with(suffix)
@@ -207,7 +218,7 @@ impl CasObjectStore for InMemoryCasStore {
         path: &str,
         expected_etag: &str,
         bytes: &[u8],
-    ) -> Result<ConditionalWrite> {
+    ) -> goose_iceberg_catalog::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
         let mut guard = self.state.lock().unwrap();
         match guard.objects.get(path) {
@@ -219,7 +230,9 @@ impl CasObjectStore for InMemoryCasStore {
                     .insert(path.to_owned(), (etag.clone(), bytes.to_vec()));
                 if guard.fail_next_put_if_match_after_write {
                     guard.fail_next_put_if_match_after_write = false;
-                    bail!("simulated transport timeout after server CAS write");
+                    return Err(goose_iceberg_catalog::CatalogStoreError::timeout(
+                        "simulated transport timeout after server CAS write",
+                    ));
                 }
                 Ok(ConditionalWrite::Written { etag })
             }
@@ -230,15 +243,23 @@ impl CasObjectStore for InMemoryCasStore {
         }
     }
 
-    fn delete(&self, path: &str) -> Result<()> {
+    fn delete(&self, path: &str) -> goose_iceberg_catalog::Result<()> {
         self.validate_object_path(path)?;
         self.state.lock().unwrap().objects.remove(path);
         Ok(())
     }
 
-    fn delete_if_match(&self, path: &str, expected_etag: &str) -> Result<ConditionalWrite> {
+    fn delete_if_match(
+        &self,
+        path: &str,
+        expected_etag: &str,
+    ) -> goose_iceberg_catalog::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
-        anyhow::ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+        if expected_etag.is_empty() {
+            return Err(goose_iceberg_catalog::CatalogStoreError::invalid_input(
+                "expected ETag cannot be empty",
+            ));
+        }
         let hook = {
             let mut guard = self.state.lock().unwrap();
             if let Some((suffix, _)) = guard.before_delete_if_match.as_ref()
@@ -267,7 +288,7 @@ impl CasObjectStore for InMemoryCasStore {
         }
     }
 
-    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+    fn list_prefix(&self, prefix: &str) -> goose_iceberg_catalog::Result<Vec<String>> {
         let guard = self.state.lock().unwrap();
         Ok(guard
             .objects
@@ -278,14 +299,14 @@ impl CasObjectStore for InMemoryCasStore {
     }
 }
 
-fn empty_metadata(location: &str, uuid: &str) -> Result<TableMetadata> {
-    TableMetadata::new(
+fn empty_metadata(location: &str, uuid: &str) -> goose_iceberg_catalog::Result<TableMetadata> {
+    Ok(TableMetadata::new(
         3,
         uuid,
         location,
         1_700_000_000_000,
         &[Field::new(1, "id", "long", true)],
-    )
+    )?)
 }
 
 fn append_snapshot(
@@ -294,7 +315,7 @@ fn append_snapshot(
     snapshot_id: i64,
     attempt: usize,
     extra_summary: &[(&str, &str)],
-) -> Result<TableMetadata> {
+) -> goose_iceberg_catalog::Result<TableMetadata> {
     let location = prior.json()["location"].as_str().unwrap();
     let seq = prior.json()["last-sequence-number"].as_u64().unwrap() + 1;
     let base = format!("{location}/metadata/snap-{snapshot_id}-{attempt}");
@@ -331,7 +352,7 @@ fn append_snapshot(
         &snap.manifest_list,
         &manifest::encode_list(&snap, &list, [9; 16])?,
     )?;
-    prior.with_snapshot(&snap)
+    Ok(prior.with_snapshot(&snap)?)
 }
 
 #[test]
@@ -586,7 +607,7 @@ fn eight_concurrent_writers_linearizable_zero_lost_writes() -> Result<()> {
                                 attempt += 1;
                                 assert!(attempt < 256, "exceeded retry budget");
                             }
-                            Err(err) => return Err(err),
+                            Err(err) => return Err(err.into()),
                         }
                     }
                 }

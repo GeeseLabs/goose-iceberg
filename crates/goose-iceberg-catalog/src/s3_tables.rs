@@ -17,10 +17,6 @@
 // SigV4 adapted from Postberg (Copyright 2026 Postberg Developers, Apache-2.0).
 use std::sync::Arc;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
-use anyhow::ensure;
 use goose_iceberg_spec::TableMetadata;
 use hmac::Hmac;
 use hmac::KeyInit;
@@ -44,6 +40,10 @@ use time::macros::format_description;
 use crate::Catalog;
 use crate::DurabilityUncertain;
 use crate::ObjectIO;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::bail;
+use crate::error::ensure;
 use crate::governance;
 use crate::http;
 
@@ -331,7 +331,7 @@ impl Catalog for S3TablesCatalog {
 
 #[cfg(test)]
 #[test]
-fn static_credentials_known_signature() -> Result<()> {
+fn static_credentials_known_signature() -> anyhow::Result<()> {
     let mut r = Request::new(
         Method::GET,
         "https://example.org:8443/tables/arn%3Aaws%2Fbucket/ns/t/metadata-location".parse()?,

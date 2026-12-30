@@ -16,11 +16,12 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
 use goose_iceberg_spec::Schema;
 use goose_iceberg_spec::ViewMetadata;
 use goose_iceberg_spec::ViewRepresentation;
 
+use crate::error::Result;
+use crate::error::ensure;
 use crate::s3_cas::Namespace;
 use crate::s3_cas::TableIdent;
 
@@ -188,7 +189,7 @@ impl LoadedView {
     ) -> Result<()> {
         crate::check_managed_write(&self.ident.to_string(), &self.metadata.properties, origin)?;
         if let Some(tag) = expected {
-            anyhow::ensure!(!tag.is_empty(), "expected ETag cannot be empty");
+            ensure!(!tag.is_empty(), "expected ETag cannot be empty");
             if self.etag.as_deref() != Some(tag) {
                 return Err(crate::CatalogError::CommitConflict {
                     resource: self.ident.to_string(),

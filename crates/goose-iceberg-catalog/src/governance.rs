@@ -13,15 +13,15 @@
 // limitations under the License.
 
 //! Table maintenance and ownership preconditions, independent of AWS clients.
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::ensure;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::fixed_width;
 use serde_json::Value;
 
 use crate::WriteOrigin;
 use crate::check_managed_table_write;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::ensure;
 
 fn contains_fixed(ty: &Value) -> bool {
     if let Some(name) = ty.as_str() {

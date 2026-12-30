@@ -131,12 +131,12 @@ fn read_metric_map(datum: Option<Datum>, field_name: &str) -> Result<BTreeMap<i3
         return Ok(BTreeMap::new());
     };
     let Datum::Array(items) = inner else {
-        anyhow::bail!("invalid Avro map for {field_name}");
+        bail!("invalid Avro map for {field_name}");
     };
     let mut out = BTreeMap::new();
     for item in items {
         let Datum::Record(fields) = item else {
-            anyhow::bail!("invalid Avro map entry in {field_name}");
+            bail!("invalid Avro map entry in {field_name}");
         };
         let mut key = None;
         let mut value = None;
@@ -167,12 +167,12 @@ fn read_bound_map(datum: Option<Datum>, field_name: &str) -> Result<BTreeMap<i32
         return Ok(BTreeMap::new());
     };
     let Datum::Array(items) = inner else {
-        anyhow::bail!("invalid Avro map for {field_name}");
+        bail!("invalid Avro map for {field_name}");
     };
     let mut out = BTreeMap::new();
     for item in items {
         let Datum::Record(fields) = item else {
-            anyhow::bail!("invalid Avro map entry in {field_name}");
+            bail!("invalid Avro map entry in {field_name}");
         };
         let mut key = None;
         let mut value = None;
@@ -196,7 +196,7 @@ fn read_bound_map(datum: Option<Datum>, field_name: &str) -> Result<BTreeMap<i32
 
 pub(super) fn read_entry_stats(datum: &mut Datum) -> Result<ColumnStats> {
     let Datum::Record(entry_fields) = datum else {
-        anyhow::bail!("invalid manifest entry record");
+        bail!("invalid manifest entry record");
     };
     let data_file = &mut entry_fields
         .iter_mut()
@@ -278,12 +278,12 @@ pub(super) fn read_partition_summaries(
         return Ok(None);
     };
     let Datum::Array(items) = inner else {
-        anyhow::bail!("invalid Avro partitions summary");
+        bail!("invalid Avro partitions summary");
     };
     let mut summaries = Vec::with_capacity(items.len());
     for item in items {
         let Datum::Record(fields) = item else {
-            anyhow::bail!("invalid partition summary record");
+            bail!("invalid partition summary record");
         };
         let mut contains_null = None;
         let mut contains_nan = None;
@@ -293,24 +293,24 @@ pub(super) fn read_partition_summaries(
             match name.as_str() {
                 "contains_null" => {
                     let Datum::Boolean(b) = v else {
-                        anyhow::bail!("invalid contains_null");
+                        bail!("invalid contains_null");
                     };
                     contains_null = Some(b);
                 }
                 "contains_nan" => match unwrap_optional(v)? {
                     None => {}
                     Some(Datum::Boolean(b)) => contains_nan = Some(b),
-                    _ => anyhow::bail!("invalid contains_nan"),
+                    _ => bail!("invalid contains_nan"),
                 },
                 "lower_bound" => match unwrap_optional(v)? {
                     None => {}
                     Some(Datum::Bytes(b)) => lower_bound = Some(b),
-                    _ => anyhow::bail!("invalid lower_bound"),
+                    _ => bail!("invalid lower_bound"),
                 },
                 "upper_bound" => match unwrap_optional(v)? {
                     None => {}
                     Some(Datum::Bytes(b)) => upper_bound = Some(b),
-                    _ => anyhow::bail!("invalid upper_bound"),
+                    _ => bail!("invalid upper_bound"),
                 },
                 _ => {}
             }

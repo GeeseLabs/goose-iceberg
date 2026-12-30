@@ -12,28 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Iceberg REST v1. Versions are metadata locations. The server publishes
-//! metadata from the updates, while callers stage immutable files through ObjectIO.
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+//! Iceberg REST v1 synchronous `reqwest::blocking` catalog adapter built atop
+//! [`crate::rest_protocol`].
+//!
+//! Versions are metadata locations. The server publishes metadata from the updates, while callers
+//! stage immutable files through [`ObjectIO`].
+
 use std::sync::Arc;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::ensure;
-use goose_iceberg_spec::Schema;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::ViewMetadata;
-use goose_iceberg_spec::ViewVersion;
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderName;
 use reqwest::header::HeaderValue;
-use serde::Deserialize;
-use serde::Serialize;
-use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
@@ -48,11 +42,16 @@ use crate::ObjectIO;
 use crate::ReplaceViewRequest;
 use crate::TableIdent;
 use crate::ViewCatalog;
+use crate::error::Context;
+use crate::error::Result;
+use crate::error::ensure;
 use crate::http;
+pub use crate::rest_protocol::*;
 
 pub struct RestCatalog {
     client: Client,
     headers: HeaderMap,
+    routes: RestRoutes,
     root: String,
     collection: String,
     url: String,
@@ -72,9 +71,10 @@ impl RestCatalog {
         location: &str,
         io: Arc<dyn ObjectIO>,
     ) -> Result<Self> {
-        let valid = |s: &str| !matches!(s, "" | "." | "..") && !s.contains('\u{1f}');
         ensure!(
-            !namespace.is_empty() && namespace.iter().all(|s| valid(s)) && valid(name),
+            !namespace.is_empty()
+                && namespace.iter().all(|s| valid_rest_segment(s))
+                && valid_rest_segment(name),
             "invalid table identifier"
         );
         if let Some((scheme, target)) = location.split_once("://") {
@@ -87,27 +87,20 @@ impl RestCatalog {
         }
         let location = location.trim_end_matches('/');
         ensure!(!location.is_empty(), "empty table location");
-        let mut root = format!("{}/v1", endpoint.trim_end_matches('/'));
-        for part in prefix
-            .trim_matches('/')
-            .split('/')
-            .filter(|p| !p.is_empty())
-        {
-            ensure!(valid(part), "invalid prefix");
-            root.push('/');
-            root.push_str(&http::encode(part));
-        }
-        let collection = format!(
-            "{root}/namespaces/{}/tables",
-            http::encode(&namespace.join("\u{1f}"))
-        );
+        let routes = RestRoutes::from_slash_prefix(prefix)?;
+        let ns_key = encode_namespace_key(namespace)?;
+        let base = endpoint.trim_end_matches('/');
+        let root = RestRoutes::full_url(base, routes.root());
+        let collection = RestRoutes::full_url(base, &routes.tables_path(&ns_key));
+        let url = RestRoutes::full_url(base, &routes.table_path(&ns_key, name));
         Ok(Self {
             client: http::client(endpoint)?,
             headers: HeaderMap::new(),
+            routes,
             root,
-            url: format!("{collection}/{}", http::encode(name)),
             collection,
-            namespace: namespace.iter().map(|s| s.to_string()).collect(),
+            url,
+            namespace: namespace.iter().map(|s| (*s).to_owned()).collect(),
             name: name.into(),
             location: location.into(),
             io,
@@ -118,6 +111,7 @@ impl RestCatalog {
         ensure!(!token.is_empty(), "empty token");
         self.with_header("authorization", &format!("Bearer {token}"))
     }
+
     pub fn with_header(mut self, name: &str, value: &str) -> Result<Self> {
         let mut value = HeaderValue::from_str(value)?;
         value.set_sensitive(true);
@@ -125,6 +119,7 @@ impl RestCatalog {
             .insert(HeaderName::from_bytes(name.as_bytes())?, value);
         Ok(self)
     }
+
     fn post(&self, url: &str, body: Value, publish: bool) -> Result<Value> {
         let req = self
             .client
@@ -140,20 +135,28 @@ impl RestCatalog {
             result
         }
     }
+
     fn stage(&self, next: &TableMetadata) -> Result<Value> {
         let n = next.json();
-        let mut properties = n.get("properties").cloned().unwrap_or(json!({}));
-        properties["format-version"] = json!(next.format().to_string());
         let spec = items(n, "partition-specs")
             .find(|s| s["spec-id"] == n["default-spec-id"])
             .context("missing partition spec")?;
         let order = items(n, "sort-orders")
             .find(|s| s["order-id"] == n["default-sort-order-id"])
             .context("missing sort order")?;
+        let mut properties = n.get("properties").cloned().unwrap_or(json!({}));
+        properties["format-version"] = json!(next.format().to_string());
         let staged = self.post(
             &self.collection,
-            json!({"name":self.name,"schema":next.schema(),"location":self.location,
-            "partition-spec":spec,"write-order":order,"properties":properties,"stage-create":true}),
+            json!({
+                "name": self.name,
+                "schema": next.schema(),
+                "location": self.location,
+                "partition-spec": spec,
+                "write-order": order,
+                "properties": properties,
+                "stage-create": true,
+            }),
             false,
         )?;
         let table = TableMetadata::validate(staged["metadata"].clone())?;
@@ -168,26 +171,34 @@ impl RestCatalog {
         Ok(table.json()["table-uuid"].clone())
     }
 
+    fn base_origin(&self) -> &str {
+        self.root
+            .strip_suffix(self.routes.root())
+            .unwrap_or(&self.root)
+    }
+
     fn views_collection_url(&self, namespace: &Namespace) -> Result<String> {
-        validate_rest_namespace(namespace)?;
-        Ok(format!(
-            "{}/namespaces/{}/views",
-            self.root,
-            http::encode(&namespace.levels().join("\u{1f}"))
+        let ns_key = encode_namespace_key(namespace.levels())?;
+        Ok(RestRoutes::full_url(
+            self.base_origin(),
+            &self.routes.views_path(&ns_key),
         ))
     }
 
     fn view_url(&self, ident: &TableIdent) -> Result<String> {
-        let collection = self.views_collection_url(&ident.namespace)?;
+        let ns_key = encode_namespace_key(ident.namespace.levels())?;
         ensure!(
             valid_rest_segment(&ident.name),
             "invalid REST view identifier"
         );
-        Ok(format!("{collection}/{}", http::encode(&ident.name)))
+        Ok(RestRoutes::full_url(
+            self.base_origin(),
+            &self.routes.view_path(&ns_key, &ident.name),
+        ))
     }
 
     fn decode_load_view(&self, ident: &TableIdent, body: Value) -> Result<LoadedView> {
-        let response: RestLoadViewResponse = serde_json::from_value(body)?;
+        let response: LoadViewResponse = serde_json::from_value(body)?;
         let metadata = match response.metadata {
             Some(metadata) => {
                 metadata.validate()?;
@@ -222,7 +233,7 @@ impl RestCatalog {
         if response.status() == StatusCode::NOT_FOUND {
             return Err(CatalogError::NotFound(namespace.to_string()).into());
         }
-        let parsed: RestListViewsResponse = serde_json::from_value(http::json(response)?)?;
+        let parsed: ListTablesResponse = serde_json::from_value(http::json(response)?)?;
         let mut views = Vec::with_capacity(parsed.identifiers.len());
         for item in parsed.identifiers {
             let ns = Namespace::new(item.namespace)?;
@@ -243,21 +254,10 @@ impl RestCatalog {
             valid_rest_segment(&ident.name),
             "invalid REST view identifier"
         );
-        let preview = ViewMetadata::create(
-            uuid::Uuid::new_v4().to_string(),
-            request
-                .location
-                .clone()
-                .unwrap_or_else(|| self.location.clone()),
-            request.schema.clone(),
-            request.representations.clone(),
-            request.default_catalog.clone(),
-            request.default_namespace.clone(),
-            request.properties.clone(),
-            request.timestamp_ms,
-        )?;
+        let preview =
+            build_validated_view_draft(uuid::Uuid::new_v4().to_string(), &self.location, &request)?;
         let version = preview.current_version()?;
-        let payload = RestCreateViewPayload {
+        let payload = CreateViewPayload {
             name: &ident.name,
             location: request.location.as_deref(),
             schema: &request.schema,
@@ -319,94 +319,16 @@ impl RestCatalog {
         let url = self.view_url(ident)?;
         let loaded = self.load_view(ident)?;
         crate::check_managed_write(&ident.to_string(), &loaded.metadata.properties, origin)?;
-        if let Some(expected) = request.expected_etag.as_deref() {
-            ensure!(!expected.is_empty(), "expected ETag cannot be empty");
-            if loaded.etag.as_deref() != Some(expected) {
-                return Err(CatalogError::CommitConflict {
-                    resource: ident.to_string(),
-                    detail: format!("expected etag {expected}"),
-                }
-                .into());
-            }
-        }
-        let next = loaded.metadata.replace(
-            request.schema,
-            request.representations,
-            request.default_catalog,
-            request.default_namespace,
-            request.properties,
-            request.timestamp_ms,
+        let rest_ident = RestTableIdentifier {
+            namespace: ident.namespace.levels().to_vec(),
+            name: ident.name.clone(),
+        };
+        let (_, payload) = build_replace_view_commit(
+            &rest_ident,
+            &loaded.metadata,
+            loaded.etag.as_deref(),
+            request,
         )?;
-        next.validate_transition(&loaded.metadata)?;
-
-        const LAST_ADDED_ID: i32 = -1;
-        let requirements = vec![json!({
-            "type": "assert-view-uuid",
-            "uuid": loaded.metadata.view_uuid,
-        })];
-        let mut updates = Vec::new();
-        let prior_schema_ids: BTreeSet<i32> = loaded
-            .metadata
-            .schemas
-            .iter()
-            .map(|s| s.schema_id)
-            .collect();
-        let mut added_schema_id = None;
-        for schema in &next.schemas {
-            if !prior_schema_ids.contains(&schema.schema_id) {
-                added_schema_id = Some(schema.schema_id);
-                updates.push(json!({
-                    "action": "add-schema",
-                    "schema": schema,
-                }));
-            }
-        }
-        let mut new_version = next.current_version()?.clone();
-        if added_schema_id == Some(new_version.schema_id) {
-            new_version.schema_id = LAST_ADDED_ID;
-        }
-        updates.push(json!({
-            "action": "add-view-version",
-            "view-version": new_version,
-        }));
-        updates.push(json!({
-            "action": "set-current-view-version",
-            "view-version-id": LAST_ADDED_ID,
-        }));
-
-        let mut set_props = BTreeMap::new();
-        for (k, v) in &next.properties {
-            if loaded.metadata.properties.get(k) != Some(v) {
-                set_props.insert(k.clone(), v.clone());
-            }
-        }
-        if !set_props.is_empty() {
-            updates.push(json!({
-                "action": "set-properties",
-                "updates": set_props,
-            }));
-        }
-        let removals: Vec<&String> = loaded
-            .metadata
-            .properties
-            .keys()
-            .filter(|k| !next.properties.contains_key(*k))
-            .collect();
-        if !removals.is_empty() {
-            updates.push(json!({
-                "action": "remove-properties",
-                "removals": removals,
-            }));
-        }
-
-        let payload = json!({
-            "identifier": {
-                "namespace": ident.namespace.levels(),
-                "name": ident.name,
-            },
-            "requirements": requirements,
-            "updates": updates,
-        });
         let req = self
             .client
             .post(&url)
@@ -535,6 +457,7 @@ impl ObjectIO for RestCatalog {
         self.io.put(path, bytes)
     }
 }
+
 impl Catalog for RestCatalog {
     fn location(&self) -> &str {
         &self.location
@@ -546,8 +469,6 @@ impl Catalog for RestCatalog {
         Ok(self.location == other.trim_end_matches('/'))
     }
     fn revalidate_before_commit(&self) -> bool {
-        // Refresh the build version before validation. CAS then reads the
-        // server's base for the REST requirements and updates.
         true
     }
     fn load(&self) -> Result<Option<(String, Vec<u8>)>> {
@@ -589,210 +510,31 @@ impl Catalog for RestCatalog {
             );
             prior.json().clone()
         } else {
-            // A staged create may assign the table UUID. Consumers reload after publication.
-            initial.push(json!({"action":"assign-uuid","uuid":self.stage(&next)?}));
+            initial.push(json!({"action": "assign-uuid", "uuid": self.stage(&next)?}));
             Value::Null
         };
-        let (requirements, updates) = changes(&prior, &next, initial)?;
-        let result = self.post(
-            &self.url,
-            json!({"identifier":{"namespace":self.namespace,"name":self.name},
-            "requirements":requirements,"updates":updates}),
-            true,
+        let commit_req = build_table_commit_changes(
+            Some(RestTableIdentifier {
+                namespace: self.namespace.clone(),
+                name: self.name.clone(),
+            }),
+            (!prior.is_null()).then_some(&prior),
+            &prior,
+            &next,
+            initial,
+            TableUpdateDiffOptions {
+                use_last_added_id_sentinel: false,
+                strict_immutable_collections: true,
+                trim_location_slash: true,
+            },
         )?;
+        let result = self.post(&self.url, serde_json::to_value(&commit_req)?, true)?;
         Ok(http::field(&result, "metadata-location")
             .context(DurabilityUncertain)?
             .into())
     }
 }
 
-fn valid_rest_segment(s: &str) -> bool {
-    !matches!(s, "" | "." | "..") && !s.contains('\u{1f}')
-}
-
-fn validate_rest_namespace(namespace: &Namespace) -> Result<()> {
-    ensure!(
-        !namespace.levels().is_empty() && namespace.levels().iter().all(|s| valid_rest_segment(s)),
-        "invalid REST namespace identifier"
-    );
-    Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-struct RestViewIdentifier {
-    namespace: Vec<String>,
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct RestListViewsResponse {
-    #[serde(default)]
-    identifiers: Vec<RestViewIdentifier>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "kebab-case")]
-struct RestCreateViewPayload<'a> {
-    name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    location: Option<&'a str>,
-    schema: &'a Schema,
-    view_version: &'a ViewVersion,
-    properties: &'a BTreeMap<String, String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct RestLoadViewResponse {
-    #[serde(default)]
-    metadata_location: Option<String>,
-    #[serde(default)]
-    metadata: Option<ViewMetadata>,
-}
-
 fn items<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     v[key].as_array().into_iter().flatten()
-}
-
-fn refs(v: &Value) -> Map<String, Value> {
-    let mut refs = v["refs"].as_object().cloned().unwrap_or_default();
-    if let Some(id) = v["current-snapshot-id"].as_i64().filter(|id| *id > 0) {
-        refs.entry("main")
-            .or_insert(json!({"type":"branch","snapshot-id":id}));
-    }
-    refs
-}
-
-fn changes(
-    old: &Value,
-    next: &TableMetadata,
-    mut updates: Vec<Value>,
-) -> Result<(Vec<Value>, Vec<Value>)> {
-    let n = next.json();
-    let mut requirements = if old.is_null() {
-        vec![json!({"type":"assert-create"})]
-    } else {
-        vec![
-            json!({"type":"assert-table-uuid","uuid":old["table-uuid"]}),
-            json!({"type":"assert-current-schema-id","current-schema-id":old["current-schema-id"]}),
-            json!({"type":"assert-last-assigned-field-id","last-assigned-field-id":old["last-column-id"]}),
-            json!({"type":"assert-last-assigned-partition-id","last-assigned-partition-id":old["last-partition-id"]}),
-            json!({"type":"assert-default-spec-id","default-spec-id":old["default-spec-id"]}),
-            json!({"type":"assert-default-sort-order-id","default-sort-order-id":old["default-sort-order-id"]}),
-        ]
-    };
-    if n["format-version"] != old["format-version"] {
-        updates.push(json!({"action":"upgrade-format-version","format-version":next.format()}));
-    }
-    if old.is_null() {
-        let location = http::field(n, "location")?.trim_end_matches('/');
-        updates.push(json!({"action":"set-location","location":location}));
-    }
-    for (collection, id, action, field) in [
-        ("schemas", "schema-id", "add-schema", "schema"),
-        ("partition-specs", "spec-id", "add-spec", "spec"),
-        ("sort-orders", "order-id", "add-sort-order", "sort-order"),
-    ] {
-        let mut prior_by_id: BTreeMap<i64, &Value> = items(old, collection)
-            .map(|v| {
-                let key = v[id]
-                    .as_i64()
-                    .with_context(|| format!("missing integer {id} in {collection}"))?;
-                Ok((key, v))
-            })
-            .collect::<Result<_>>()?;
-        for item in items(n, collection) {
-            let key = item[id]
-                .as_i64()
-                .with_context(|| format!("missing integer {id} in {collection}"))?;
-            if let Some(prior) = prior_by_id.remove(&key) {
-                ensure!(item == prior, "changed immutable {id}");
-            } else {
-                updates.push(json!({"action":action,(field):item}));
-            }
-        }
-        ensure!(
-            prior_by_id.is_empty(),
-            "unsupported removal from {collection}"
-        );
-    }
-    for (key, action, field) in [
-        ("current-schema-id", "set-current-schema", "schema-id"),
-        ("default-spec-id", "set-default-spec", "spec-id"),
-        (
-            "default-sort-order-id",
-            "set-default-sort-order",
-            "sort-order-id",
-        ),
-    ] {
-        if old[key] != n[key] {
-            updates.push(json!({"action":action,(field):n[key]}));
-        }
-    }
-    let previous_ids: BTreeSet<_> = items(old, "snapshots")
-        .map(|s| s["snapshot-id"].as_i64().unwrap())
-        .collect();
-    let mut added = items(n, "snapshots")
-        .filter(|s| !previous_ids.contains(&s["snapshot-id"].as_i64().unwrap()))
-        .collect::<Vec<_>>();
-    added.sort_by_key(|s| s["sequence-number"].as_u64());
-    for s in added {
-        updates.push(json!({"action":"add-snapshot","snapshot":s}));
-    }
-    let before = refs(old);
-    let after = refs(n);
-    let names: BTreeSet<_> = before
-        .keys()
-        .chain(after.keys())
-        .map(String::as_str)
-        .chain(["main"])
-        .collect();
-    for name in names {
-        if !old.is_null() {
-            requirements.push(json!({"type":"assert-ref-snapshot-id","ref":name,"snapshot-id":before.get(name).map(|r|&r["snapshot-id"])}));
-        }
-        if before.get(name) != after.get(name) {
-            if let Some(r) = after.get(name) {
-                let mut update = r.clone();
-                update["action"] = json!("set-snapshot-ref");
-                update["ref-name"] = json!(name);
-                updates.push(update);
-            } else {
-                updates.push(json!({"action":"remove-snapshot-ref","ref-name":name}));
-            }
-        }
-    }
-    let expired: Vec<_> = previous_ids
-        .into_iter()
-        .filter(|id| !next.snapshots().contains_key(id))
-        .collect();
-    if !expired.is_empty() {
-        updates.push(json!({"action":"remove-snapshots","snapshot-ids":expired}));
-    }
-    let mut properties = Map::new();
-    for (k, v) in n["properties"].as_object().into_iter().flatten() {
-        if &old["properties"][k] != v {
-            properties.insert(k.clone(), v.clone());
-        }
-    }
-    if !properties.is_empty() {
-        updates.push(json!({"action":"set-properties","updates":properties}));
-    }
-    let removed: Vec<_> = old["properties"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(k, _)| n["properties"].get(k).is_none())
-        .map(|(k, _)| k)
-        .collect();
-    if !removed.is_empty() {
-        updates.push(json!({"action":"remove-properties","removals":removed}));
-    }
-    for k in ["statistics", "partition-statistics", "encryption-keys"] {
-        ensure!(
-            old[k] == n[k] || (old.is_null() && n[k] == json!([])),
-            "unsupported update to {k}"
-        );
-    }
-    Ok((requirements, updates))
 }

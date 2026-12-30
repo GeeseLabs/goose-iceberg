@@ -65,8 +65,10 @@ jobs:
         run: cargo deny --all-features check
       - name: Check sans-IO dependencies
         run: |
-          cargo tree --locked -p goose-iceberg-spec --prefix none > "$RUNNER_TEMP/spec-tree"
-          if grep -E '^(arrow|parquet|tokio|reqwest|opendal)(-| )' "$RUNNER_TEMP/spec-tree"; then exit 1; fi
+          cargo tree --locked -e normal -p goose-iceberg-spec --prefix none > "$RUNNER_TEMP/spec-tree"
+          if grep -E '^(anyhow|arrow|parquet|tokio|reqwest|opendal)(-| )' "$RUNNER_TEMP/spec-tree"; then exit 1; fi
+          cargo tree --locked -e normal -p goose-iceberg-catalog --no-default-features --prefix none > "$RUNNER_TEMP/catalog-tree"
+          if grep -E '^(anyhow|arrow|parquet|tokio|reqwest|opendal)(-| )' "$RUNNER_TEMP/catalog-tree"; then exit 1; fi
           cargo tree --locked -p goose-iceberg-workspace --prefix none > "$RUNNER_TEMP/workspace-tree"
           if grep -E '^(arrow|parquet|tokio|reqwest|opendal|schemars|serde-saphyr|apache-avro|roaring)(-| )' "$RUNNER_TEMP/workspace-tree"; then exit 1; fi
       - name: Check clippy

@@ -17,10 +17,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
-use anyhow::ensure;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -28,6 +24,15 @@ use time::Date;
 use time::OffsetDateTime;
 use time::format_description::well_known::Iso8601;
 use time::format_description::well_known::Rfc3339;
+
+use crate::error::Result;
+use crate::error::SpecError;
+use crate::error::SpecErrorKind;
+use crate::error::bail;
+use crate::error::ensure;
+
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+const NANOS_PER_MICRO: i64 = 1_000;
 
 fn default_struct_type() -> String {
     "struct".to_owned()
@@ -66,27 +71,38 @@ impl Schema {
     /// Validate Iceberg schema invariants: struct type, non-negative schema ID,
     /// unique valid field IDs/names/types, and valid identifier field IDs.
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.schema_type == "struct", "schema type must be struct");
-        ensure!(self.schema_id >= 0, "invalid schema ID {}", self.schema_id);
+        ensure!(
+            self.schema_type == "struct",
+            SpecErrorKind::InvalidSchema,
+            "schema type must be struct"
+        );
+        ensure!(
+            self.schema_id >= 0,
+            SpecErrorKind::InvalidSchema,
+            "invalid schema ID {}",
+            self.schema_id
+        );
         let mut ids = BTreeSet::new();
         let mut identifiers = BTreeSet::new();
         let mut names = BTreeSet::new();
         for column in columns(&self.fields) {
             ensure!(
                 (1..2147483448).contains(&column.id) && ids.insert(column.id),
+                SpecErrorKind::InvalidSchema,
                 "invalid or duplicate field ID {}",
                 column.id
             );
             if let Some(f) = column.field {
                 ensure!(
                     !f.name.is_empty() && names.insert((column.parent, &f.name)),
+                    SpecErrorKind::InvalidSchema,
                     "invalid or duplicate field name"
                 );
                 if !f.initial_default.is_null() {
                     f.default_literal()?;
                 }
                 if !f.write_default.is_null() {
-                    f.parse_default(&f.write_default)?;
+                    f.write_default_literal()?;
                 }
             }
             if let Some(ty) = column.ty.as_primitive() {
@@ -98,7 +114,11 @@ impl Schema {
             }
         }
         for id in &self.identifier_field_ids {
-            ensure!(identifiers.remove(id), "invalid identifier field");
+            ensure!(
+                identifiers.remove(id),
+                SpecErrorKind::InvalidSchema,
+                "invalid identifier field"
+            );
         }
         Ok(())
     }
@@ -128,13 +148,19 @@ pub enum IcebergType {
         element_id: i32,
         element: Box<IcebergType>,
         element_required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        element_doc: Option<String>,
     },
     Map {
         key_id: i32,
         key: Box<IcebergType>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_doc: Option<String>,
         value_id: i32,
         value: Box<IcebergType>,
         value_required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_doc: Option<String>,
     },
     #[serde(untagged)]
     Primitive(String),
@@ -259,6 +285,8 @@ pub struct Field {
     pub required: bool,
     #[serde(rename = "type")]
     pub ty: IcebergType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub initial_default: Value,
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -312,10 +340,12 @@ impl Eq for Literal {}
 pub fn fixed_width(ty: &str) -> Option<usize> {
     ty.strip_prefix("fixed[")?
         .strip_suffix(']')?
+        .trim()
         .parse::<usize>()
         .ok()
         .filter(|n| *n > 0 && *n <= i32::MAX as usize)
 }
+
 pub fn decimal_type(ty: &str) -> Option<(u8, i8)> {
     let (p, s) = ty
         .strip_prefix("decimal(")?
@@ -347,6 +377,7 @@ fn validate_primitive(ty: &str) -> Result<()> {
                 | "variant"
         ) || fixed_width(ty).is_some()
             || decimal_type(ty).is_some(),
+        SpecErrorKind::InvalidSchema,
         "unsupported field type {ty}"
     );
     Ok(())
@@ -366,11 +397,13 @@ fn can_promote(from: &IcebergType, to: &IcebergType) -> bool {
                 element_id: a,
                 element: old,
                 element_required: required,
+                ..
             },
             List {
                 element_id: b,
                 element,
                 element_required,
+                ..
             },
         ) => a == b && (*required || !element_required) && can_promote(old, element),
         (
@@ -380,6 +413,7 @@ fn can_promote(from: &IcebergType, to: &IcebergType) -> bool {
                 value_id: b,
                 value: old_value,
                 value_required: required,
+                ..
             },
             Map {
                 key_id,
@@ -387,6 +421,7 @@ fn can_promote(from: &IcebergType, to: &IcebergType) -> bool {
                 value_id,
                 value,
                 value_required,
+                ..
             },
         ) => {
             a == key_id
@@ -408,6 +443,24 @@ fn can_promote(from: &IcebergType, to: &IcebergType) -> bool {
     }
 }
 
+fn parse_iso_timestamp_nanos(raw: &str, require_offset: bool) -> Result<i128> {
+    let raw = raw.trim();
+    if let Ok(dt) = OffsetDateTime::parse(raw, &Rfc3339) {
+        return Ok(dt.unix_timestamp_nanos());
+    }
+    if !require_offset && let Ok(dt) = time::PrimitiveDateTime::parse(raw, &Iso8601::DEFAULT) {
+        return Ok(dt.assume_utc().unix_timestamp_nanos());
+    }
+    // Also accept naive ISO-8601 timestamps without trailing offset on timestamptz when produced
+    // by engines that omit `Z` in JSON defaults.
+    if require_offset && let Ok(dt) = time::PrimitiveDateTime::parse(raw, &Iso8601::DEFAULT) {
+        return Ok(dt.assume_utc().unix_timestamp_nanos());
+    }
+    Err(SpecError::schema(format!(
+        "invalid ISO-8601 timestamp '{raw}'"
+    )))
+}
+
 impl Field {
     pub fn new(
         id: i32,
@@ -420,15 +473,36 @@ impl Field {
             name: name.into(),
             ty: ty.into(),
             required,
+            doc: None,
             initial_default: Value::Null,
             write_default: Value::Null,
         }
     }
+
+    /// Attach column documentation text (`doc`).
+    pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
+        self.doc = Some(doc.into());
+        self
+    }
+
+    /// Attach an Iceberg v3 JSON `initial-default` value.
+    pub fn with_initial_default(mut self, value: Value) -> Self {
+        self.initial_default = value;
+        self
+    }
+
+    /// Attach an Iceberg v3 JSON `write-default` value.
+    pub fn with_write_default(mut self, value: Value) -> Self {
+        self.write_default = value;
+        self
+    }
+
     /// Check an existing column's evolution or a post-creation addition.
     pub fn validate_evolution(&self, previous: Option<&Field>) -> Result<()> {
         if let Some(old) = previous {
             ensure!(
                 old.required || !self.required,
+                SpecErrorKind::InvalidSchema,
                 "optional field {} cannot become required",
                 self.id
             );
@@ -436,12 +510,14 @@ impl Field {
                 old.id == self.id
                     && can_promote(&old.ty, &self.ty)
                     && old.initial_default == self.initial_default,
+                SpecErrorKind::InvalidSchema,
                 "incompatible field history for {}",
                 self.id
             );
         } else if self.required {
             ensure!(
                 !self.initial_default.is_null() && !self.write_default.is_null(),
+                SpecErrorKind::InvalidSchema,
                 "new required field {} needs initial and write defaults",
                 self.id
             );
@@ -449,13 +525,28 @@ impl Field {
         Ok(())
     }
 
+    /// Decode `self.initial_default` into a typed [`Literal`].
     pub fn default_literal(&self) -> Result<Literal> {
         self.parse_default(&self.initial_default)
     }
-    pub(crate) fn parse_default(&self, v: &Value) -> Result<Literal> {
-        let text = || v.as_str().context("expected string default");
+
+    /// Decode `self.write_default` into a typed [`Literal`].
+    pub fn write_default_literal(&self) -> Result<Literal> {
+        self.parse_default(&self.write_default)
+    }
+
+    /// Decode an Iceberg v3 JSON `initial-default` or `write-default` value into a [`Literal`].
+    pub fn parse_default(&self, v: &Value) -> Result<Literal> {
+        let text = || {
+            v.as_str()
+                .ok_or_else(|| SpecError::schema("expected string default"))
+        };
         let Some(ty) = self.ty.as_primitive() else {
-            ensure!(v.is_null(), "non-null nested defaults are unsupported");
+            ensure!(
+                v.is_null(),
+                SpecErrorKind::InvalidSchema,
+                "non-null nested defaults are unsupported"
+            );
             return Ok(Literal::Null);
         };
         validate_primitive(ty)?;
@@ -463,59 +554,128 @@ impl Field {
             return Ok(Literal::Null);
         }
         Ok(match ty {
-            "boolean" => Literal::Boolean(v.as_bool().context("expected boolean")?),
-            "int" => Literal::Int(i32::deserialize(v)?),
-            "long" => Literal::Long(v.as_i64().context("expected long")?),
+            "boolean" => Literal::Boolean(
+                v.as_bool()
+                    .ok_or_else(|| SpecError::schema("expected boolean"))?,
+            ),
+            "int" => {
+                Literal::Int(i32::deserialize(v).map_err(|e| SpecError::schema(e.to_string()))?)
+            }
+            "long" => Literal::Long(
+                v.as_i64()
+                    .ok_or_else(|| SpecError::schema("expected long"))?,
+            ),
             "float" => {
-                let n = v.as_f64().context("expected float")? as f32;
-                ensure!(n.is_finite(), "float overflow");
+                let n = v
+                    .as_f64()
+                    .ok_or_else(|| SpecError::schema("expected float"))?
+                    as f32;
+                ensure!(
+                    n.is_finite(),
+                    SpecErrorKind::InvalidSchema,
+                    "float overflow"
+                );
                 Literal::Float(n)
             }
-            "double" => Literal::Double(v.as_f64().context("expected double")?),
+            "double" => Literal::Double(
+                v.as_f64()
+                    .ok_or_else(|| SpecError::schema("expected double"))?,
+            ),
             "string" => Literal::String(text()?.into()),
-            "uuid" => Literal::Uuid(uuid::Uuid::parse_str(text()?)?.into_bytes()),
+            "uuid" => Literal::Uuid(
+                uuid::Uuid::parse_str(text()?)
+                    .map_err(|e| SpecError::schema(e.to_string()))?
+                    .into_bytes(),
+            ),
             "date" => {
-                Literal::Date(Date::parse(text()?, &Iso8601::DEFAULT)?.to_julian_day() - 2440588)
+                if let Some(s) = v.as_str() {
+                    Literal::Date(Date::parse(s, &Iso8601::DEFAULT)?.to_julian_day() - 2440588)
+                } else if let Some(days) = v.as_i64().and_then(|d| i32::try_from(d).ok()) {
+                    Literal::Date(days)
+                } else {
+                    bail!(SpecErrorKind::InvalidSchema, "invalid date default")
+                }
             }
             "time" => {
-                let t = time::Time::parse(text()?, &Iso8601::DEFAULT)?;
-                Literal::Time((t - time::Time::MIDNIGHT).whole_microseconds().try_into()?)
+                if let Some(s) = v.as_str() {
+                    let t = time::Time::parse(s, &Iso8601::DEFAULT)?;
+                    Literal::Time(
+                        (t - time::Time::MIDNIGHT)
+                            .whole_microseconds()
+                            .try_into()
+                            .map_err(|_| SpecError::schema("time default overflow"))?,
+                    )
+                } else if let Some(us) = v.as_i64().filter(|us| (0..MICROS_PER_DAY).contains(us)) {
+                    Literal::Time(us)
+                } else {
+                    bail!(SpecErrorKind::InvalidSchema, "invalid time default")
+                }
             }
             "timestamp" | "timestamptz" => {
-                let t = if ty == "timestamp" {
-                    time::PrimitiveDateTime::parse(text()?, &Iso8601::DEFAULT)?.assume_utc()
+                if let Some(s) = v.as_str() {
+                    let nanos = parse_iso_timestamp_nanos(s, ty == "timestamptz")?;
+                    Literal::Timestamp(
+                        nanos
+                            .div_euclid(1_000)
+                            .try_into()
+                            .map_err(|_| SpecError::schema("timestamp default overflow"))?,
+                    )
+                } else if let Some(us) = v.as_i64() {
+                    Literal::Timestamp(us)
                 } else {
-                    OffsetDateTime::parse(text()?, &Rfc3339)?
-                };
-                Literal::Timestamp(t.unix_timestamp_nanos().div_euclid(1_000).try_into()?)
+                    bail!(SpecErrorKind::InvalidSchema, "invalid timestamp default")
+                }
             }
             "timestamp_ns" | "timestamptz_ns" => {
-                let t = if ty == "timestamp_ns" {
-                    time::PrimitiveDateTime::parse(text()?, &Iso8601::DEFAULT)?.assume_utc()
+                if let Some(s) = v.as_str() {
+                    let nanos = parse_iso_timestamp_nanos(s, ty == "timestamptz_ns")?;
+                    Literal::TimestampNanos(
+                        nanos
+                            .try_into()
+                            .map_err(|_| SpecError::schema("timestamp_ns default overflow"))?,
+                    )
+                } else if let Some(ns) = v.as_i64() {
+                    Literal::TimestampNanos(ns)
                 } else {
-                    OffsetDateTime::parse(text()?, &Rfc3339)?
-                };
-                Literal::TimestampNanos(t.unix_timestamp_nanos().try_into()?)
+                    bail!(SpecErrorKind::InvalidSchema, "invalid timestamp_ns default")
+                }
             }
-            "unknown" => bail!("non-null unknown defaults are unsupported"),
-            "variant" => bail!("non-null variant defaults are unsupported"),
+            "unknown" => bail!(
+                SpecErrorKind::InvalidSchema,
+                "non-null unknown defaults are unsupported"
+            ),
+            "variant" => bail!(
+                SpecErrorKind::InvalidSchema,
+                "non-null variant defaults are unsupported"
+            ),
             _ if ty == "binary" || fixed_width(ty).is_some() => {
                 let hex = text()?;
-                ensure!(hex.is_ascii() && hex.len() % 2 == 0, "invalid hex");
+                ensure!(
+                    hex.is_ascii() && hex.len() % 2 == 0,
+                    SpecErrorKind::InvalidSchema,
+                    "invalid hex"
+                );
                 let bytes = (0..hex.len())
                     .step_by(2)
-                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|i| {
+                        u8::from_str_radix(&hex[i..i + 2], 16)
+                            .map_err(|e| SpecError::schema(e.to_string()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 if ty == "binary" {
                     Literal::Binary(bytes)
                 } else {
-                    ensure!(Some(bytes.len()) == fixed_width(ty), "wrong fixed length");
+                    ensure!(
+                        Some(bytes.len()) == fixed_width(ty),
+                        SpecErrorKind::InvalidSchema,
+                        "wrong fixed length"
+                    );
                     Literal::Fixed(bytes)
                 }
             }
             _ => {
                 let Some((precision, scale)) = decimal_type(ty) else {
-                    bail!("invalid decimal")
+                    bail!(SpecErrorKind::InvalidSchema, "invalid decimal")
                 };
                 let raw = text()?;
                 let (whole, frac) = raw.split_once('.').unwrap_or((raw, ""));
@@ -523,17 +683,34 @@ impl Field {
                     frac.len() == scale as usize
                         && !whole.trim_start_matches('-').is_empty()
                         && frac.bytes().all(|b| b.is_ascii_digit()),
+                    SpecErrorKind::InvalidSchema,
                     "invalid decimal"
                 );
-                let n = format!("{whole}{frac}").parse::<i128>()?;
+                let n = format!("{whole}{frac}")
+                    .parse::<i128>()
+                    .map_err(|e| SpecError::schema(e.to_string()))?;
                 ensure!(
                     n.unsigned_abs() < 10u128.pow(precision.into()),
+                    SpecErrorKind::InvalidSchema,
                     "decimal overflow"
                 );
                 Literal::Decimal(n)
             }
         })
     }
+}
+
+/// Converts a microsecond timestamp bound to an inclusive nanosecond bound (`+999 ns` when
+/// `upper` is `true`, clamped to `[i64::MIN, i64::MAX]`) so manifest bounds computed in
+/// microseconds still enclose every sub-microsecond nanosecond value in the data file.
+pub fn timestamp_micros_to_nanos_bound(micros: i64, upper: bool) -> i64 {
+    let nanos = i128::from(micros) * i128::from(NANOS_PER_MICRO);
+    let nanos = if upper {
+        nanos + i128::from(NANOS_PER_MICRO - 1)
+    } else {
+        nanos
+    };
+    nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64
 }
 
 /// Encodes an unscaled two's-complement decimal integer in minimal big-endian bytes

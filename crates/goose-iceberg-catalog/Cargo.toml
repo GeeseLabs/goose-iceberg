@@ -21,7 +21,6 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 goose-iceberg-spec.workspace = true
 hex = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
@@ -37,6 +36,9 @@ time = { workspace = true, features = [
   "macros",
 ], optional = true }
 uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+anyhow.workspace = true
 
 [features]
 default = ["local"]

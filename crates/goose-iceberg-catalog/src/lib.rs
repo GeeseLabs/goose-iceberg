@@ -42,14 +42,11 @@
 //! );
 //! assert_eq!(commit(&catalog, create, &table)?, CommitOutcome::Conflict);
 //! # }
-//! # Ok::<(), anyhow::Error>(())
+//! # Ok::<(), goose_iceberg_catalog::CatalogStoreError>(())
 //! ```
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::ensure;
 use goose_iceberg_spec::Entry;
 use goose_iceberg_spec::Snapshot;
 use goose_iceberg_spec::TableMetadata;
@@ -57,11 +54,19 @@ use goose_iceberg_spec::location::object_key;
 use goose_iceberg_spec::manifest;
 use goose_iceberg_spec::manifest::ManifestFile;
 
+pub mod error;
 #[path = "ownership.rs"]
 mod fence;
 pub mod governance;
 #[cfg(any(feature = "rest", feature = "s3-tables"))]
 mod http;
+pub mod rest_protocol;
+
+pub use error::CatalogStoreError;
+pub use error::CatalogStoreErrorKind;
+use error::Context;
+pub use error::Result;
+use error::ensure;
 /// Ownership checks and publication options.
 pub mod ownership {
     pub use crate::fence::*;
@@ -115,6 +120,12 @@ pub use ownership::check_managed_write;
 pub use ownership::table_properties;
 #[cfg(feature = "rest")]
 pub mod rest;
+#[cfg(not(feature = "rest"))]
+/// Transport-agnostic Apache Iceberg REST Catalog v1 protocol (always available even without the
+/// `rest` / `reqwest::blocking` feature).
+pub mod rest {
+    pub use crate::rest_protocol::*;
+}
 pub mod retention;
 #[cfg(feature = "rest")]
 pub use rest::RestCatalog;
@@ -171,7 +182,7 @@ pub trait ObjectIO: Send + Sync {
     }
     /// Canonical identity used for deduplicating immutable objects.
     fn object_key(&self, path: &str) -> Result<String> {
-        object_key(path)
+        Ok(object_key(path)?)
     }
     /// Never replace an existing object with different bytes.
     fn put(&self, path: &str, bytes: &[u8]) -> Result<()>;
@@ -328,9 +339,11 @@ fn decode(
     objects: &Objects,
 ) -> Result<manifest::DecodedSnapshot> {
     let decoded = manifest::decode_predecoded(table, snapshot, list, |path| {
-        Ok(objects
-            .get(&io.object_key(path)?)
-            .context("missing manifest")?)
+        Ok::<_, CatalogStoreError>(
+            objects
+                .get(&io.object_key(path)?)
+                .context("missing manifest")?,
+        )
     })?;
     let mut paths = BTreeSet::new();
     for entry in &decoded.entries {
@@ -544,9 +557,8 @@ fn all_retained_from_parent(
     Ok(true)
 }
 
-fn may_need_full_history(err: &anyhow::Error) -> bool {
-    err.chain()
-        .any(|cause| cause.is::<manifest::HistoryValidationError>())
+fn may_need_full_history(err: &CatalogStoreError) -> bool {
+    err.is_history_validation()
 }
 
 fn validate_snapshots(
@@ -678,7 +690,7 @@ fn validate_snapshots(
             history.observe_decoded(prior, s, list, &decoded)?;
             positions.observe(s, list, &decoded.entries, published, next.format())?;
         }
-        history.validate_writers(prior, next)
+        Ok(history.validate_writers(prior, next)?)
     })();
     match run {
         Ok(()) => Ok(()),
