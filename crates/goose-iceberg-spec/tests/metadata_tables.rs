@@ -143,6 +143,17 @@ fn extract_metadata_only_tables_snapshots_history_refs_and_log() {
     assert_eq!(refs[1].snapshot_id, 10);
     assert_eq!(refs[1].max_reference_age_in_ms, Some(86_400_000));
 
+    // When `refs` omits an explicit `main` entry (or `refs` is omitted altogether) while
+    // `current-snapshot-id` is set, `$refs` still synthesizes the implicit `main` branch.
+    let mut no_refs_raw = table.json().clone();
+    no_refs_raw.as_object_mut().unwrap().remove("refs");
+    let no_refs_table = TableMetadata::validate(no_refs_raw).unwrap();
+    let implicit_refs = extract_refs(&no_refs_table).unwrap();
+    assert_eq!(implicit_refs.len(), 1);
+    assert_eq!(implicit_refs[0].name, "main");
+    assert_eq!(implicit_refs[0].kind, SnapshotRefKind::Branch);
+    assert_eq!(implicit_refs[0].snapshot_id, 20);
+
     let log =
         extract_metadata_log_entries(&table, Some("s3://lake/orders/metadata/v3.metadata.json"));
     assert_eq!(log.len(), 3);

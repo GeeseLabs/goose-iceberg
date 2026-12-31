@@ -351,9 +351,23 @@ pub fn extract_history(metadata: &TableMetadata) -> Vec<HistoryRecord> {
 }
 
 /// Extract `$refs` records sorted by reference name (including the implicit `main` branch when
-/// `current-snapshot-id` is set).
+/// `current-snapshot-id` is set and `refs` omits an explicit `"main"` entry).
 pub fn extract_refs(metadata: &TableMetadata) -> Result<Vec<RefRecord>> {
-    let refs = snapshot_refs(metadata)?;
+    let mut refs = snapshot_refs(metadata)?;
+    if !refs.contains_key("main")
+        && let Some(current) = metadata.current()
+    {
+        refs.insert(
+            "main".to_owned(),
+            crate::SnapshotRef {
+                snapshot_id: current.snapshot_id,
+                kind: SnapshotRefKind::Branch,
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            },
+        );
+    }
     Ok(refs
         .into_iter()
         .map(|(name, spec)| RefRecord {
