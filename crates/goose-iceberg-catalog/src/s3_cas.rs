@@ -2725,7 +2725,7 @@ impl Catalog for S3CasTableHandle {
     }
 }
 
-fn normalize_warehouse(raw: &str) -> Result<String> {
+pub(crate) fn normalize_warehouse(raw: &str) -> Result<String> {
     let trimmed = raw.trim_end_matches('/');
     ensure!(
         !trimmed.is_empty() && !trimmed.contains('\0'),
