@@ -21,11 +21,11 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::diff::classify_rest_http_status;
-use super::diff::extract_safe_iceberg_error_detail;
 use crate::error::CatalogStoreError;
 use crate::error::CatalogStoreErrorKind;
 use crate::error::Result;
+use crate::rest_protocol::diff::classify_rest_http_status;
+use crate::rest_protocol::diff::extract_safe_iceberg_error_detail;
 
 /// Authentication mode configured for an Iceberg REST catalog (used for tailored remediation
 /// hints without carrying any secret values).

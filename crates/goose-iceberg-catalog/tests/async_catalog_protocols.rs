@@ -460,6 +460,13 @@ fn async_rest_oauth_refresh_sigv4_retry_publish_ambiguity_and_diagnostics() {
                         body: br#"{"error":{"message":"backend timeout"}}"#.to_vec(),
                     });
                 }
+                if url.ends_with("/v1/p1/namespaces/sales/views") && method == "POST" {
+                    return Ok(HttpResponse {
+                        status: 503,
+                        headers: Vec::new(),
+                        body: br#"{"error":{"message":"backend timeout"}}"#.to_vec(),
+                    });
+                }
                 Ok(HttpResponse {
                     status: 404,
                     headers: Vec::new(),
@@ -495,13 +502,29 @@ fn async_rest_oauth_refresh_sigv4_retry_publish_ambiguity_and_diagnostics() {
         assert_eq!(namespaces.len(), 2);
         assert_eq!(token_fetches.load(Ordering::Relaxed), 3);
 
-        // 503 on commit_table promotes to CommitUnknown (never silently retried).
+        // 503 on commit_table and create_view both promote to CommitUnknown (never silently
+        // retried).
         let commit_err = client
             .commit_table("sales", "orders", &CommitTableRequest::default())
             .await
             .unwrap_err();
         assert_eq!(commit_err.kind(), CatalogStoreErrorKind::CommitUnknown);
         assert!(!commit_err.to_string().contains(secret));
+
+        let view_err = client
+            .create_view(
+                "sales",
+                "orders_v",
+                CreateViewRequest::new(
+                    Schema::new(0, vec![Field::new(1, "id", "long", false)]),
+                    vec![ViewRepresentation::sql("SELECT 1", "goose")],
+                    vec!["sales".into()],
+                    1_000,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(view_err.kind(), CatalogStoreErrorKind::CommitUnknown);
 
         // SigV4 expired credential triggers single renewal retry.
         let sig_http = Arc::new(MockHttp {

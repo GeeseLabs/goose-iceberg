@@ -386,17 +386,22 @@ impl AsyncRestClient {
         decode_json_response(&body)
     }
 
-    async fn publish<T: for<'de> Deserialize<'de>>(&self, request: RestHttpRequest) -> Result<T> {
+    async fn publish_with<T>(
+        &self,
+        request: RestHttpRequest,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
         // Acquire credentials before sending a non-retryable mutation.
         self.resolve_bearer_token(None).await?;
         if let AsyncRestAuth::SigV4(signer) = self.auth.as_ref() {
             signer.prepare().await?;
         }
-        let result = self
-            .send(request)
-            .await
-            .and_then(|body| decode_json_response(&body));
+        let result = self.send(request).await.and_then(|body| decode(&body));
         result.map_err(classify_publish_error)
+    }
+
+    async fn publish<T: for<'de> Deserialize<'de>>(&self, request: RestHttpRequest) -> Result<T> {
+        self.publish_with(request, decode_json_response).await
     }
 
     /// Fetch `GET /v1/config` and cache the advertised route prefix when no explicit prefix is
@@ -660,15 +665,10 @@ impl AsyncRestClient {
             view_version: draft.current_version()?,
             properties: &request.properties,
         };
-        let body = self
-            .send(RestHttpRequest::post_json(
-                routes.views_path(namespace),
-                &payload,
-                false,
-                false,
-            )?)
+        let http = RestHttpRequest::post_json(routes.views_path(namespace), &payload, false, true)?;
+        let (metadata_location, metadata) = self
+            .publish_with(http, decode_validated_view_response)
             .await?;
-        let (metadata_location, metadata) = decode_validated_view_response(&body)?;
         Ok(AsyncLoadedView {
             metadata_location,
             metadata,
@@ -698,15 +698,11 @@ impl AsyncRestClient {
             request,
         )?;
         let routes = self.routes().await?;
-        let body = self
-            .send(RestHttpRequest::post_json(
-                routes.view_path(namespace, view),
-                &payload,
-                false,
-                false,
-            )?)
+        let http =
+            RestHttpRequest::post_json(routes.view_path(namespace, view), &payload, false, true)?;
+        let (metadata_location, metadata) = self
+            .publish_with(http, decode_validated_view_response)
             .await?;
-        let (metadata_location, metadata) = decode_validated_view_response(&body)?;
         Ok(AsyncLoadedView {
             metadata_location,
             metadata,
