@@ -76,98 +76,44 @@ pub fn snapshot_refs(metadata: &TableMetadata) -> Result<BTreeMap<String, Snapsh
     Ok(out)
 }
 
-/// Resolve a [`SnapshotSelector`] against `metadata`.
-///
-/// - [`SnapshotSelector::Current`] returns `Ok(None)` for an empty table with no current snapshot.
-/// - [`SnapshotSelector::SnapshotId`], [`SnapshotSelector::Branch`], and [`SnapshotSelector::Tag`]
-///   error when the requested snapshot or reference does not exist (or has the wrong ref kind).
-/// - [`SnapshotSelector::TimestampMs`] selects the latest snapshot in `snapshot-log` (or snapshot
-///   table when `snapshot-log` is absent) whose timestamp is `<= target_ms`.
+/// Resolve a [`SnapshotSelector`] against `metadata` via [`TableMetadata::resolve_selector`].
 pub fn resolve_selector<'a>(
     metadata: &'a TableMetadata,
     selector: &SnapshotSelector,
 ) -> Result<Option<&'a Snapshot>> {
-    let snapshots = metadata.snapshots();
-    match selector {
-        SnapshotSelector::Current => Ok(metadata.current()),
-        SnapshotSelector::SnapshotId(id) => {
-            let snap = snapshots
-                .get(id)
-                .ok_or_else(|| SpecError::metadata(format!("Iceberg snapshot {id} not found")))?;
-            Ok(Some(snap))
-        }
-        SnapshotSelector::Branch(name) => {
-            resolve_named_ref(metadata, name, SnapshotRefKind::Branch).map(Some)
-        }
-        SnapshotSelector::Tag(name) => {
-            resolve_named_ref(metadata, name, SnapshotRefKind::Tag).map(Some)
-        }
-        SnapshotSelector::TimestampMs(target_ms) => {
-            let best_from_log = metadata
-                .json()
-                .get("snapshot-log")
-                .and_then(Value::as_array)
-                .and_then(|log| {
-                    log.iter()
-                        .filter_map(|entry| {
-                            let ts = entry.get("timestamp-ms")?.as_i64()?;
-                            let sid = entry.get("snapshot-id")?.as_i64()?;
-                            (ts <= *target_ms).then_some((ts, sid))
-                        })
-                        .filter(|(_, sid)| snapshots.contains_key(sid))
-                        .max_by_key(|(ts, _)| *ts)
-                        .and_then(|(_, sid)| snapshots.get(&sid))
-                });
-            if let Some(snap) = best_from_log {
-                return Ok(Some(snap));
-            }
-            let best_direct = snapshots
-                .values()
-                .filter(|s| s.timestamp_ms <= *target_ms)
-                .max_by_key(|s| (s.timestamp_ms, s.sequence_number));
-            let snap = best_direct.ok_or_else(|| {
-                SpecError::metadata(format!(
-                    "No Iceberg snapshot found at or before timestamp {target_ms}"
-                ))
-            })?;
-            Ok(Some(snap))
-        }
-    }
-}
-
-fn resolve_named_ref<'a>(
-    metadata: &'a TableMetadata,
-    name: &str,
-    expected_kind: SnapshotRefKind,
-) -> Result<&'a Snapshot> {
-    let snapshots = metadata.snapshots();
-    let refs = snapshot_refs(metadata)?;
-    if let Some(entry) = refs.get(name) {
-        ensure!(
-            entry.kind == expected_kind,
-            "Iceberg ref '{name}' is a {}, not a {}",
-            entry.kind.as_str(),
-            expected_kind.as_str()
-        );
-        return snapshots.get(&entry.snapshot_id).ok_or_else(|| {
-            SpecError::metadata(format!(
-                "Iceberg {} '{name}' points to missing snapshot {}",
-                expected_kind.as_str(),
-                entry.snapshot_id
-            ))
-        });
-    }
-    if expected_kind == SnapshotRefKind::Branch
-        && name == "main"
-        && let Some(cur) = metadata.current()
-    {
-        return Ok(cur);
-    }
-    bail!("Iceberg {} '{name}' not found", expected_kind.as_str())
+    metadata.resolve_selector(selector)
 }
 
 fn validate_ref_name(name: &str) -> Result<()> {
-    ensure!(!name.trim().is_empty(), "Iceberg ref name cannot be empty");
+    let trimmed = name.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed == name,
+        "Iceberg ref name cannot be empty or have leading/trailing whitespace"
+    );
+    Ok(())
+}
+
+fn append_snapshot_log_if_needed(
+    raw: &mut Value,
+    snapshot_id: i64,
+    timestamp_ms: i64,
+) -> Result<()> {
+    if raw.get("snapshot-log").is_none_or(Value::is_null) {
+        raw["snapshot-log"] = json!([]);
+    }
+    let log = raw["snapshot-log"]
+        .as_array_mut()
+        .ok_or_else(|| SpecError::metadata("metadata snapshot-log must be a JSON array"))?;
+    let last_id = log
+        .last()
+        .and_then(|entry| entry.get("snapshot-id"))
+        .and_then(Value::as_i64);
+    if last_id != Some(snapshot_id) {
+        log.push(json!({
+            "timestamp-ms": timestamp_ms,
+            "snapshot-id": snapshot_id,
+        }));
+    }
     Ok(())
 }
 
@@ -189,6 +135,10 @@ pub fn apply_ref_update(
     ensure!(now_ms >= 0, "invalid metadata update timestamp");
     let snapshots = metadata.snapshots();
     let mut raw = metadata.json().clone();
+    let prev_updated = raw["last-updated-ms"].as_i64().unwrap_or(0);
+    let updated_ms = prev_updated.max(now_ms);
+    let mut main_head_changed_to: Option<i64> = None;
+
     if raw.get("refs").is_none_or(Value::is_null) {
         raw["refs"] = json!({});
     }
@@ -239,6 +189,7 @@ pub fn apply_ref_update(
             }
             if name == "main" && raw["current-snapshot-id"].as_i64() != Some(*snapshot_id) {
                 raw["current-snapshot-id"] = json!(*snapshot_id);
+                main_head_changed_to = Some(*snapshot_id);
                 changed = true;
             }
         }
@@ -318,6 +269,7 @@ pub fn apply_ref_update(
                 refs_obj.insert(name.clone(), serde_json::to_value(&updated)?);
                 if name == "main" {
                     raw["current-snapshot-id"] = json!(*target_snapshot_id);
+                    main_head_changed_to = Some(*target_snapshot_id);
                 }
                 changed = true;
             }
@@ -352,8 +304,10 @@ pub fn apply_ref_update(
     if !changed {
         return Ok((metadata.clone(), false));
     }
-    let prev_updated = raw["last-updated-ms"].as_i64().unwrap_or(0);
-    raw["last-updated-ms"] = json!(prev_updated.max(now_ms));
+    if let Some(new_main_id) = main_head_changed_to {
+        append_snapshot_log_if_needed(&mut raw, new_main_id, updated_ms)?;
+    }
+    raw["last-updated-ms"] = json!(updated_ms);
     let validated = TableMetadata::validate(raw)?;
     Ok((validated, true))
 }

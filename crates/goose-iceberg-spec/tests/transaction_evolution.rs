@@ -374,6 +374,46 @@ fn refs_branch_tag_lifecycle_fast_forward_and_selector_resolution() {
     )
     .unwrap();
     assert!(!changed_again);
+
+    // Leading/trailing whitespace in ref names is rejected.
+    assert!(
+        apply_ref_update(
+            &table,
+            &RefUpdate::CreateTag {
+                name: " padded ".into(),
+                snapshot_id: 1,
+                max_ref_age_ms: None,
+                replace: false,
+            },
+            3_600,
+        )
+        .is_err()
+    );
+
+    // Replacing `main` updates both `current-snapshot-id` and `snapshot-log` so in-memory
+    // timestamp selectors immediately observe the rollback.
+    let (rolled_back, changed) = apply_ref_update(
+        &table,
+        &RefUpdate::CreateBranch {
+            name: "main".into(),
+            snapshot_id: 1,
+            min_snapshots_to_keep: None,
+            max_snapshot_age_ms: None,
+            max_ref_age_ms: None,
+            replace: true,
+        },
+        3_700,
+    )
+    .unwrap();
+    assert!(changed);
+    assert_eq!(rolled_back.current().unwrap().snapshot_id, 1);
+    assert_eq!(
+        resolve_selector(&rolled_back, &SnapshotSelector::TimestampMs(3_700))
+            .unwrap()
+            .unwrap()
+            .snapshot_id,
+        1
+    );
 }
 
 #[test]
