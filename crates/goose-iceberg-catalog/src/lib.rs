@@ -54,6 +54,9 @@ use goose_iceberg_spec::location::object_key;
 use goose_iceberg_spec::manifest;
 use goose_iceberg_spec::manifest::ManifestFile;
 
+pub mod async_io;
+pub mod async_rest;
+pub mod async_s3_cas;
 pub mod error;
 #[path = "ownership.rs"]
 mod fence;
@@ -62,6 +65,18 @@ pub mod governance;
 mod http;
 pub mod rest_protocol;
 
+pub use async_io::BoxFuture;
+pub use async_io::Clock;
+pub use async_io::HttpIo;
+pub use async_io::HttpRequest;
+pub use async_io::HttpResponse;
+pub use async_io::RequestSigner;
+pub use async_io::StorageIo;
+pub use async_io::SystemClock;
+pub use async_rest::AsyncLoadedView;
+pub use async_rest::AsyncRestAuth;
+pub use async_rest::AsyncRestClient;
+pub use async_s3_cas::AsyncS3CasCatalog;
 pub use error::CatalogStoreError;
 pub use error::CatalogStoreErrorKind;
 use error::Context;

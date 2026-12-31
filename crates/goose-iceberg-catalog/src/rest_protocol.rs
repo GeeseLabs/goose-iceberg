@@ -20,11 +20,13 @@
 //! synchronous `reqwest::blocking` callers (`RestCatalog`) and async engine HTTP transports
 //! (`GooseDB`) share one protocol implementation.
 
+mod diagnostics;
 mod diff;
 mod oauth;
 mod payloads;
 mod routes;
 
+pub use diagnostics::*;
 pub use diff::*;
 pub use oauth::*;
 pub use payloads::*;
