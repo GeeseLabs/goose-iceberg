@@ -31,12 +31,15 @@
 //! # Ok::<(), goose_iceberg_spec::SpecError>(())
 //! ```
 pub mod clone;
+pub mod compaction;
 pub mod deletes;
 pub mod diff;
 pub mod discovery;
 pub mod error;
 pub mod evolution;
+pub mod health;
 pub mod location;
+pub mod maintenance;
 pub mod manifest;
 mod metadata;
 pub mod occ_rebase;

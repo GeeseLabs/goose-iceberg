@@ -19,6 +19,11 @@ use std::collections::BTreeSet;
 
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::location::object_key;
+use goose_iceberg_spec::maintenance::OrphanCandidate;
+use goose_iceberg_spec::maintenance::SnapshotRetentionPolicy;
+use goose_iceberg_spec::maintenance::canonical_table_root;
+use goose_iceberg_spec::maintenance::compute_retained_snapshots;
+use goose_iceberg_spec::maintenance::plan_orphan_gc;
 use goose_iceberg_spec::manifest::ManifestCache;
 
 use crate::Lists;
@@ -26,7 +31,6 @@ use crate::ObjectIO;
 use crate::error::CatalogStoreError;
 use crate::error::Context;
 use crate::error::Result;
-use crate::error::ensure;
 use crate::fetch;
 
 #[derive(Clone, Copy, Debug)]
@@ -60,29 +64,24 @@ impl RetentionPlan {
         inventory: impl IntoIterator<Item = (&'a str, i64)>,
         grace_ms: u64,
     ) -> Result<BTreeSet<String>> {
-        let mut candidates = BTreeSet::new();
+        let mut candidates = Vec::new();
         for (location, modified) in inventory {
             let key = object_key(location)?;
-            let Some(relative) = key.strip_prefix(&self.root) else {
-                continue;
-            };
-            if relative.is_empty()
-                || relative.ends_with('/')
-                || relative.split('/').any(|part| matches!(part, "." | ".."))
-                || matches!(
-                    relative,
-                    "metadata/.commit.lock" | "metadata/version-hint.text"
-                )
-                || self.reachable.contains(&key)
-            {
-                continue;
-            }
-            if modified >= 0 && self.now_ms > modified && self.now_ms.abs_diff(modified) > grace_ms
-            {
-                candidates.insert(key);
-            }
+            candidates.push(OrphanCandidate {
+                uri: key.clone(),
+                canonical_key: key,
+                size_bytes: 0,
+                last_modified_ms: Some(modified),
+            });
         }
-        Ok(candidates)
+        let plan = plan_orphan_gc(
+            &self.root,
+            &candidates,
+            &self.reachable,
+            self.now_ms,
+            grace_ms,
+        )?;
+        Ok(plan.orphan_keys)
     }
 }
 
@@ -91,64 +90,11 @@ impl RetentionPolicy {
     /// branch's ancestry. Tags pin a single snapshot. Recent unreferenced
     /// snapshots (e.g. staged writes) receive the table-wide age window.
     pub fn retained_snapshots(&self, table: &TableMetadata, now_ms: i64) -> Result<BTreeSet<i64>> {
-        ensure!(
-            self.min_snapshots_to_keep > 0 && now_ms >= 0,
-            "invalid retention policy or clock"
+        let policy = SnapshotRetentionPolicy::for_catalog(
+            self.min_snapshots_to_keep,
+            self.max_snapshot_age_ms,
         );
-        let mut retained = BTreeSet::new();
-        let mut ancestors = BTreeSet::new();
-        let mut branch = |mut id: i64, min: u64, age: u64| {
-            let mut depth = 0;
-            while let Some(s) = table.snapshots().get(&id) {
-                ancestors.insert(id);
-                if depth < min || now_ms <= s.timestamp_ms || now_ms.abs_diff(s.timestamp_ms) <= age
-                {
-                    retained.insert(id);
-                }
-                depth += 1;
-                let Some(parent) = s.parent_snapshot_id else {
-                    break;
-                };
-                id = parent;
-            }
-        };
-        let meta = table.json();
-        if let Some(refs) = meta["refs"].as_object() {
-            for r in refs.values().filter(|r| r["type"] == "branch") {
-                branch(
-                    r["snapshot-id"].as_i64().unwrap(),
-                    r["min-snapshots-to-keep"]
-                        .as_u64()
-                        .unwrap_or(self.min_snapshots_to_keep),
-                    r["max-snapshot-age-ms"]
-                        .as_u64()
-                        .unwrap_or(self.max_snapshot_age_ms),
-                );
-            }
-        } else if let Some(s) = table.current() {
-            branch(
-                s.snapshot_id,
-                self.min_snapshots_to_keep,
-                self.max_snapshot_age_ms,
-            );
-        }
-        for r in meta["refs"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(_, r)| r)
-        {
-            retained.insert(r["snapshot-id"].as_i64().unwrap());
-        }
-        for s in table.snapshots().values() {
-            if !ancestors.contains(&s.snapshot_id)
-                && (now_ms <= s.timestamp_ms
-                    || now_ms.abs_diff(s.timestamp_ms) <= self.max_snapshot_age_ms)
-            {
-                retained.insert(s.snapshot_id);
-            }
-        }
-        Ok(retained)
+        Ok(compute_retained_snapshots(table, policy, now_ms)?)
     }
 
     /// The current metadata file's own path is not recorded in its JSON.
@@ -218,12 +164,7 @@ impl RetentionPolicy {
                 }
             }
         }
-        let root = object_key(meta["location"].as_str().unwrap())?;
-        let root = if root.ends_with('/') {
-            root
-        } else {
-            format!("{root}/")
-        };
+        let root = canonical_table_root(meta["location"].as_str().unwrap())?;
         Ok(RetentionPlan {
             retained,
             reachable,
