@@ -300,35 +300,72 @@ fn expire_snapshots_orphan_gc_and_maintain_guard_invariants() {
     assert!(plan.next_metadata.snapshots().contains_key(&4));
     assert!(!plan.next_metadata.snapshots().contains_key(&2));
 
-    // Orphan GC protects live files, recent files, and unknown mtimes.
+    // Orphan GC protects live files, recent/grace-boundary/clock-skew/unknown-mtime files,
+    // external paths, traversal segments, directory markers, and catalog control files.
     let candidates = vec![
         OrphanCandidate {
             uri: "s3://lake/events/data/live.parquet".into(),
-            canonical_key: "events/data/live.parquet".into(),
+            canonical_key: "s3://lake/events/data/live.parquet".into(),
             size_bytes: 100,
             last_modified_ms: Some(1_000),
         },
         OrphanCandidate {
             uri: "s3://lake/events/data/recent.parquet".into(),
-            canonical_key: "events/data/recent.parquet".into(),
+            canonical_key: "s3://lake/events/data/recent.parquet".into(),
             size_bytes: 200,
             last_modified_ms: Some(4_500),
         },
         OrphanCandidate {
+            uri: "s3://lake/events/data/at_grace_boundary.parquet".into(),
+            canonical_key: "s3://lake/events/data/at_grace_boundary.parquet".into(),
+            size_bytes: 250,
+            last_modified_ms: Some(4_000),
+        },
+        OrphanCandidate {
             uri: "s3://lake/events/data/unknown_mtime.parquet".into(),
-            canonical_key: "events/data/unknown_mtime.parquet".into(),
+            canonical_key: "s3://lake/events/data/unknown_mtime.parquet".into(),
             size_bytes: 300,
             last_modified_ms: None,
         },
         OrphanCandidate {
+            uri: "s3://lake/events/metadata/.commit.lock".into(),
+            canonical_key: "s3://lake/events/metadata/.commit.lock".into(),
+            size_bytes: 16,
+            last_modified_ms: Some(1_000),
+        },
+        OrphanCandidate {
+            uri: "s3://lake/events/metadata/version-hint.text".into(),
+            canonical_key: "s3://lake/events/metadata/version-hint.text".into(),
+            size_bytes: 16,
+            last_modified_ms: Some(1_000),
+        },
+        OrphanCandidate {
+            uri: "s3://lake/other_table/data/foreign.parquet".into(),
+            canonical_key: "s3://lake/other_table/data/foreign.parquet".into(),
+            size_bytes: 999,
+            last_modified_ms: Some(1_000),
+        },
+        OrphanCandidate {
+            uri: "s3://lake/events/data/../escape.parquet".into(),
+            canonical_key: "s3://lake/events/data/../escape.parquet".into(),
+            size_bytes: 999,
+            last_modified_ms: Some(1_000),
+        },
+        OrphanCandidate {
+            uri: "s3://lake/events/data/".into(),
+            canonical_key: "s3://lake/events/data/".into(),
+            size_bytes: 0,
+            last_modified_ms: Some(1_000),
+        },
+        OrphanCandidate {
             uri: "s3://lake/events/data/stale_orphan.parquet".into(),
-            canonical_key: "events/data/stale_orphan.parquet".into(),
+            canonical_key: "s3://lake/events/data/stale_orphan.parquet".into(),
             size_bytes: 400,
             last_modified_ms: Some(1_000),
         },
     ];
-    let live = BTreeSet::from(["events/data/live.parquet".to_owned()]);
-    let gc = plan_orphan_gc(&candidates, &live, 4_000);
+    let live = BTreeSet::from(["s3://lake/events/data/live.parquet".to_owned()]);
+    let gc = plan_orphan_gc("s3://lake/events", &candidates, &live, 5_000, 1_000).unwrap();
     assert_eq!(
         gc.orphan_uris,
         vec!["s3://lake/events/data/stale_orphan.parquet"]
