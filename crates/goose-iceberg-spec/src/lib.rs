@@ -42,6 +42,7 @@ pub mod location;
 pub mod maintenance;
 pub mod manifest;
 mod metadata;
+pub mod metadata_tables;
 pub mod occ_rebase;
 pub mod puffin;
 pub mod refs;
