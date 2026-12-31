@@ -337,6 +337,96 @@ impl PartialEq for Literal {
 }
 impl Eq for Literal {}
 
+impl std::hash::Hash for Literal {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use Literal::*;
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Null => {}
+            Boolean(v) => v.hash(state),
+            Int(v) | Date(v) => v.hash(state),
+            Long(v) | Time(v) | Timestamp(v) | TimestampNanos(v) => v.hash(state),
+            Float(v) => {
+                let bits = if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() };
+                bits.hash(state);
+            }
+            Double(v) => {
+                let bits = if v.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    v.to_bits()
+                };
+                bits.hash(state);
+            }
+            String(v) => v.hash(state),
+            Binary(v) | Fixed(v) => v.hash(state),
+            Uuid(v) => v.hash(state),
+            Decimal(v) => v.hash(state),
+        }
+    }
+}
+
+impl PartialOrd for Literal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Literal {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use Literal::*;
+        let tag = |lit: &Self| -> u8 {
+            match lit {
+                Null => 0,
+                Boolean(_) => 1,
+                Int(_) => 2,
+                Long(_) => 3,
+                Float(_) => 4,
+                Double(_) => 5,
+                String(_) => 6,
+                Binary(_) => 7,
+                Fixed(_) => 8,
+                Uuid(_) => 9,
+                Date(_) => 10,
+                Time(_) => 11,
+                Timestamp(_) => 12,
+                TimestampNanos(_) => 13,
+                Decimal(_) => 14,
+            }
+        };
+        let canon_f32 = |v: f32| {
+            if v.is_nan() {
+                f32::from_bits(0x7fc0_0000)
+            } else {
+                v
+            }
+        };
+        let canon_f64 = |v: f64| {
+            if v.is_nan() {
+                f64::from_bits(0x7ff8_0000_0000_0000)
+            } else {
+                v
+            }
+        };
+        match (self, other) {
+            (Null, Null) => std::cmp::Ordering::Equal,
+            (Boolean(a), Boolean(b)) => a.cmp(b),
+            (Int(a), Int(b)) | (Date(a), Date(b)) => a.cmp(b),
+            (Long(a), Long(b))
+            | (Time(a), Time(b))
+            | (Timestamp(a), Timestamp(b))
+            | (TimestampNanos(a), TimestampNanos(b)) => a.cmp(b),
+            (Float(a), Float(b)) => canon_f32(*a).total_cmp(&canon_f32(*b)),
+            (Double(a), Double(b)) => canon_f64(*a).total_cmp(&canon_f64(*b)),
+            (String(a), String(b)) => a.cmp(b),
+            (Binary(a), Binary(b)) | (Fixed(a), Fixed(b)) => a.cmp(b),
+            (Uuid(a), Uuid(b)) => a.cmp(b),
+            (Decimal(a), Decimal(b)) => a.cmp(b),
+            _ => tag(self).cmp(&tag(other)),
+        }
+    }
+}
+
 pub fn fixed_width(ty: &str) -> Option<usize> {
     ty.strip_prefix("fixed[")?
         .strip_suffix(']')?
