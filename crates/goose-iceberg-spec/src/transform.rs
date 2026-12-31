@@ -51,6 +51,22 @@ impl fmt::Display for Transform {
     }
 }
 
+impl Transform {
+    /// Default Iceberg partition field name for a source column under this transform.
+    pub fn default_field_name(self, column: &str) -> String {
+        match self {
+            Self::Identity => column.to_owned(),
+            Self::Year => format!("{column}_year"),
+            Self::Month => format!("{column}_month"),
+            Self::Day => format!("{column}_day"),
+            Self::Hour => format!("{column}_hour"),
+            Self::Bucket(n) => format!("{column}_bucket_{n}"),
+            Self::Truncate(n) => format!("{column}_trunc_{n}"),
+            Self::Void => format!("{column}_null"),
+        }
+    }
+}
+
 impl FromStr for Transform {
     type Err = SpecError;
     fn from_str(input: &str) -> Result<Self> {

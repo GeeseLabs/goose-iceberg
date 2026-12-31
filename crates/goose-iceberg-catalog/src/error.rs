@@ -461,6 +461,7 @@ impl From<SpecError> for CatalogStoreError {
             SpecErrorKind::InvalidLocation
             | SpecErrorKind::InvalidTransform
             | SpecErrorKind::InvalidView => CatalogStoreErrorKind::InvalidInput,
+            SpecErrorKind::Conflict => CatalogStoreErrorKind::Conflict,
             SpecErrorKind::InvalidMetadata
             | SpecErrorKind::InvalidSchema
             | SpecErrorKind::InvalidManifest

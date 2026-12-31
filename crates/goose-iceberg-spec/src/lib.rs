@@ -30,14 +30,18 @@
 //! assert_eq!(parsed.historical_field(1)?.name, "item");
 //! # Ok::<(), goose_iceberg_spec::SpecError>(())
 //! ```
+pub mod clone;
 pub mod deletes;
 pub mod diff;
 pub mod discovery;
 pub mod error;
+pub mod evolution;
 pub mod location;
 pub mod manifest;
 mod metadata;
+pub mod occ_rebase;
 pub mod puffin;
+pub mod refs;
 mod schema;
 pub mod summary;
 mod table_types;
