@@ -37,6 +37,9 @@ pub enum SpecErrorKind {
     InvalidView,
     /// Invalid equality/position delete planning rule or row position.
     InvalidDelete,
+    /// Optimistic concurrency conflict (stale snapshot, incompatible concurrent mutation, or
+    /// overlapping row-level delete).
+    Conflict,
     /// Incremental history validation encountered an unpublished ancestor reference requiring
     /// full-history validation.
     HistoryValidation,
@@ -98,6 +101,11 @@ impl SpecError {
         Self::new(SpecErrorKind::InvalidDelete, message)
     }
 
+    /// Construct a [`SpecErrorKind::Conflict`] error.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(SpecErrorKind::Conflict, message)
+    }
+
     /// Construct an [`SpecErrorKind::HistoryValidation`] error.
     pub fn history_validation(message: impl Into<String>) -> Self {
         Self::new(SpecErrorKind::HistoryValidation, message)
@@ -111,6 +119,11 @@ impl SpecError {
     /// Return the human-readable diagnostic message.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Return `true` when this error signals [`SpecErrorKind::Conflict`].
+    pub const fn is_conflict(&self) -> bool {
+        matches!(self.kind, SpecErrorKind::Conflict)
     }
 
     /// Return `true` when this error signals [`SpecErrorKind::HistoryValidation`].
